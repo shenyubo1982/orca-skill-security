@@ -59,7 +59,13 @@ export function endpoint(input) {
 }
 export async function download(input) {
   const url = endpoint(input)
-  const { address } = await lookup(url.hostname, { family: 4 })
+  const signal = AbortSignal.timeout(20000)
+  const { address } = await Promise.race([
+    lookup(url.hostname, { family: 4 }),
+    new Promise((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+    ),
+  ])
   assertSafe(publicIP(address))
   // Connect to the validated address only. Keep hostname for TLS and Host.
   const bytes = await new Promise((resolve, reject) => {
@@ -70,7 +76,7 @@ export async function download(input) {
         family: 4,
         rejectUnauthorized: true,
         lookup: (_, opts, cb) => cb(null, address, 4),
-        signal: AbortSignal.timeout(20000),
+        signal,
       },
       (res) => {
         if (res.statusCode !== 200) {
@@ -131,7 +137,7 @@ export function discover(home) {
   let skipped = 0,
     visited = 0
   const items = []
-  function dirs(p) {
+  function dirs(p, limit = Infinity) {
     const result = []
     try {
       if (!checked(p).isDirectory()) return result
@@ -146,7 +152,13 @@ export function discover(home) {
             skipped++
             continue
           }
-          if (e.isDirectory()) result.push(e.name)
+          if (e.isDirectory()) {
+            if (result.length >= limit) {
+              skipped++
+              break
+            }
+            result.push(e.name)
+          }
         }
       } finally {
         d.closeSync()
@@ -157,11 +169,11 @@ export function discover(home) {
     return result.sort()
   }
   function collect(p, location) {
-    for (const name of dirs(p)) {
-      if (items.length >= 100) {
-        skipped++
-        continue
-      }
+    if (items.length >= 100 || visited >= 5000) {
+      skipped++
+      return
+    }
+    for (const name of dirs(p, 100 - items.length)) {
       items.push({ name, location, p: path.join(p, name) })
     }
   }
@@ -175,4 +187,63 @@ export function discover(home) {
   for (const agent of ['agents', 'claude', 'gemini'])
     collect(path.join(home, '.' + agent, 'skills'), '~/.' + agent + '/skills')
   return { items, skipped }
+}
+
+// Record the full directory chain, including the filesystem root. Renaming
+// changes ctime, so compare stable identity separately during staging.
+function chain(p) {
+  let base = path.parse(p).root
+  const ids = []
+  for (const part of ['', ...p.slice(base.length).split(path.sep)]) {
+    base = path.join(base, part)
+    const st = fs.lstatSync(base, { bigint: true })
+    assertSafe(st.isDirectory() && !st.isSymbolicLink() && st.ino !== 0n)
+    ids.push([st.dev, st.ino, st.birthtimeNs].join(':'))
+  }
+  return ids
+}
+export function installation(home, p) {
+  assertSafe(path.isAbsolute(home) && path.resolve(home) === home)
+  assertSafe(p.startsWith(home + path.sep) && !p.includes('\\'))
+  const parts = p.slice(home.length + 1).split(path.sep)
+  assertSafe(parts.every((x) => x && x !== '.' && !x.includes('..')))
+  assertSafe(
+    (parts.length === 3 &&
+      ['.agents', '.claude', '.gemini'].includes(parts[0]) &&
+      parts[1] === 'skills') ||
+    (parts.length === 5 && parts[0] === '.orca' &&
+      parts[1] === 'bots' && parts[3] === 'skills'),
+  )
+  const ids = chain(p)
+  return { p, ids, marker: markerIdentity(p) }
+}
+function markerIdentity(p) {
+  const marker = fs.lstatSync(path.join(p, 'SKILL.md'), { bigint: true })
+  assertSafe(marker.isFile() && marker.nlink === 1n)
+  return [marker.dev, marker.ino, marker.ctimeNs].join(':')
+}
+export function uninstall(home, snapshot) {
+  const { p, ids, marker } = snapshot
+  const verify = () => {
+    const current = installation(home, p)
+    assertSafe(current.marker === marker && current.ids.join('/') === ids.join('/'))
+  }
+  verify()
+  // Move into a fresh private directory outside discovery roots. Never
+  // recursively remove the original pathname or restore over a replacement.
+  const stage = fs.mkdtempSync(path.join(home, '.skill-uninstall-'))
+  const moved = path.join(stage, 'pending')
+  const parents = chain(stage)
+  assertSafe(parents.slice(0, -1).every((id, i) => ids[i] === id))
+  try {
+    verify()
+    fs.renameSync(p, moved)
+    assertSafe(chain(moved).join('/') === [...parents, ids.at(-1)].join('/'))
+    assertSafe(markerIdentity(moved) === marker)
+    fs.rmSync(moved, { recursive: true, force: false })
+  } finally {
+    // Leave a mismatched or partially removed directory intact for inspection.
+    if (chain(stage).join('/') === parents.join('/') && !fs.readdirSync(stage).length)
+      fs.rmdirSync(stage)
+  }
 }

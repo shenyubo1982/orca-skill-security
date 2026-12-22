@@ -1,8 +1,7 @@
-import fs from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { checked, local, discover, download } from './sources.mjs'
+import { installation, uninstall, local, discover, download } from './sources.mjs'
 import { analyze } from './src/rules.mjs'
 import { score } from './src/scorer.mjs'
 import { guidance, checklist, decisionFor } from './src/plain-zh.mjs'
@@ -152,6 +151,7 @@ export function audit(input, strict, redact) {
 }
 export function service(home = homedir()) {
   const cache = new Map()
+  const skills = new Map()
   let busy = false
   return async (q) => {
     if (busy) return { error: '正在体检，请稍候' }
@@ -164,21 +164,28 @@ export function service(home = homedir()) {
       )
       const { op, target, strict, redact, id } = q
       const fields = Object.keys(q).sort().join(',')
-      if (op === 'detail' || op === 'export') {
-        assertSafe(
-          fields === 'id,op' && typeof id === 'string' && cache.has(id),
-        )
+      if (op === 'uninstall') {
+        assertSafe(fields === 'op,skillId' && typeof q.skillId === 'string')
+        const entry = skills.get(q.skillId)
+        assertSafe(entry)
+        skills.delete(q.skillId)
+        uninstall(home, entry.snapshot)
+        cache.delete(entry.id)
+        return { removed: true }
+      }
+      if (op === 'detail' || op === 'exportReport') {
+        assertSafe(fields === 'id,op' && typeof id === 'string' && cache.has(id))
         const item = cache.get(id)
         if (op === 'detail') return item.view
-        checked(home)
-        const file = 'skill-security-' + randomUUID() + '.html'
-        fs.writeFileSync(path.join(home, file), html(item.report), {
-          flag: 'wx',
-          mode: 0o600,
-        })
-        return { saved: '~/' + file }
+        return {
+          filename: 'skill-security-' + id + '.html',
+          html: html(item.report),
+        }
       }
       assertSafe(typeof strict === 'boolean' && typeof redact === 'boolean')
+      assertSafe(op === 'scan' || op === 'batch')
+      skills.clear()
+      cache.clear()
       if (op === 'scan') {
         assertSafe(
           fields === 'op,redact,strict,target' &&
@@ -193,25 +200,41 @@ export function service(home = homedir()) {
           strict,
           redact,
         )
-        cache.clear()
         cache.set(item.summary.id, item)
         return item.view
       }
       assertSafe(op === 'batch' && fields === 'op,redact,strict')
       const { items, skipped } = discover(home)
-      cache.clear()
+      // Count before auditing so even a failed sibling cannot make a path unique.
+      const counts = new Map()
+      const candidates = items.map(({ p, location, name: raw }) => {
+        const name = label(raw)
+        const displayPath = location + '/' + name
+        counts.set(displayPath, (counts.get(displayPath) || 0) + 1)
+        return { p, location, name, displayPath }
+      })
       const rows = []
       let failed = 0
-      for (const { p, name, location } of items) {
+      for (const { p, name, location, displayPath } of candidates) {
         try {
+          const snapshot = installation(home, p)
           const item = audit(local(p, home), strict, redact)
           cache.set(item.summary.id, item)
-          rows.push({ ...item.summary, location, name: label(name) })
+          const row = { ...item.summary, location, name }
+          if (name === '已隐藏') {
+            row.uninstallReason = '名称已脱敏或与隐藏占位词相同，无法安全卸载。'
+          } else if (counts.get(displayPath) > 1) {
+            row.uninstallReason = '展示路径重复，无法安全卸载。'
+          } else {
+            row.skillId = randomUUID()
+            skills.set(row.skillId, { id: row.id, snapshot })
+          }
+          rows.push(row)
         } catch {
           failed++
         }
       }
-      return { rows, skipped, failed }
+      return { rows, skipped, failed, limitReached: items.length >= 100 }
     } catch {
       return { error: '无法完成操作，请核对路径、HTTPS 地址、权限或重新体检。' }
     } finally {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
-import { publicIP, endpoint, download, discover, local } from '../sources.mjs'
+import { publicIP, endpoint, download, discover, local, installation } from '../sources.mjs'
 import activate, { service } from '../main.mjs'
 import { load } from '../src/loader.mjs'
 import https from 'node:https'
@@ -123,7 +123,7 @@ test('RPC only accepts exact schema and existing report IDs', async () => {
   ])
     assert.ok((await rpc(q)).error)
 })
-test('forced export redaction, XSS safety and exclusive creation', async (t) => {
+test('forced export redaction, XSS safety and no worker writes', async (t) => {
   const root = home(t),
     rpc = service(root)
   const target = skill(
@@ -136,11 +136,12 @@ test('forced export redaction, XSS safety and exclusive creation', async (t) => 
   assert.equal(r.checks.length, 5)
   assert.doesNotMatch(JSON.stringify(r), /TOPSECRET|<img/)
   const spy = t.mock.method(fs, 'writeFileSync')
-  const { saved } = await rpc({ op: 'export', id: r.id })
-  assert.equal(spy.mock.calls[0].arguments[2].flag, 'wx')
-  const file = path.join(root, saved.slice(2))
-  assert.equal(fs.statSync(file).mode & 511, 384)
-  const html = fs.readFileSync(file, 'utf8')
+  const { filename, html } = await rpc({ op: 'exportReport', id: r.id })
+  assert.equal(spy.mock.calls.length, 0)
+  assert.match(filename, /^skill-security-[a-f0-9-]+\.html$/)
+  assert.match(html, /<!doctype html>/i)
+  assert.ok(!html.includes(root))
+  assert.ok((await rpc({ op: 'exportReport', id: r.id, target })).error)
   assert.doesNotMatch(html, /TOPSECRET|<img|injected|SKILL\.md/)
   assert.match(html, /PI-OVERRIDE/)
 })
@@ -175,4 +176,150 @@ test('HTTPS success scans a document without storing it or returning input', asy
   })
   assert.equal(result.badge, '强烈拦截')
   assert.doesNotMatch(JSON.stringify(result), /SECRET_SAMPLE/)
+})
+
+const batchQuery = { op: 'batch', ...flags }
+const remove = (skillId) => ({ op: 'uninstall', skillId })
+
+test('only current batch handles can remove a single installation once', async (t) => {
+  const root = home(t)
+  const rpc = service(root)
+  const target = skill(root, '.agents/skills/one')
+  const other = skill(root, '.agents/skills/two')
+  fs.symlinkSync(other, path.join(target, 'link'))
+  const single = await rpc({ op: 'scan', target, ...flags })
+  const old = (await rpc(batchQuery)).rows[0]
+  const [row, second] = (await rpc(batchQuery)).rows
+  for (const q of [
+    remove(old.skillId), remove(single.id), remove(row.id), remove(target),
+    remove('00000000-0000-4000-8000-000000000000'), remove([row.skillId]),
+    { ...remove(row.skillId), path: other }, { op: 'uninstall', path: target },
+  ]) assert.ok((await rpc(q)).error)
+  assert.ok(fs.existsSync(target))
+  const q = remove(row.skillId)
+  const results = await Promise.all([rpc(q), rpc(q)])
+  assert.equal(results.filter((r) => r.removed).length, 1)
+  assert.ok((await rpc(q)).error)
+  assert.ok((await rpc({ op: 'detail', id: row.id })).error)
+  assert.ok(!fs.existsSync(target))
+  assert.ok(fs.existsSync(path.join(other, 'SKILL.md')))
+  await rpc({ op: 'scan', target: other, ...flags })
+  assert.ok((await rpc(remove(second.skillId))).error)
+})
+
+test('deny roots, nested paths, traversal, unexpected installations', (t) => {
+  const root = home(t)
+  const p = skill(root, '.agents/skills/one')
+  for (const candidate of [
+    root, path.dirname(p), path.dirname(path.dirname(p)), p + '/../one',
+    skill(root, '.agents/skills/one/nested'), skill(root, 'outside'),
+    skill(root, '.other/skills/x'), skill(root, '.orca/bots/skills/x'),
+    skill(root, '.agents/skills/a..b'),
+  ]) assert.throws(() => installation(root, candidate))
+})
+
+for (const kind of ['link', 'parent link', 'ancestor link', 'replace', 'file', 'missing']) {
+  test('reject changed batch target or chain - ' + kind, async (t) => {
+    const root = home(t)
+    const rpc = service(root)
+    const target = skill(root, '.orca/bots/demo/skills/demo')
+    const row = (await rpc(batchQuery)).rows[0]
+    const changed = kind === 'parent link' ? path.dirname(target)
+      : kind === 'ancestor link' ? path.join(root, '.orca') : target
+    const original = path.join(root, 'original')
+    fs.renameSync(changed, original)
+    if (kind.endsWith('link')) fs.symlinkSync(original, changed)
+    if (kind === 'replace') skill(root, '.orca/bots/demo/skills/demo')
+    if (kind === 'file') fs.writeFileSync(changed, 'keep')
+    assert.ok((await rpc(remove(row.skillId))).error)
+    assert.ok(fs.existsSync(original))
+    if (kind !== 'missing') assert.ok(fs.existsSync(changed))
+  })
+}
+
+test('swap at rename boundary never recursively deletes a replacement', async (t) => {
+  const root = home(t)
+  const rpc = service(root)
+  const target = skill(root, '.claude/skills/one')
+  const replacement = skill(root, 'other')
+  const row = (await rpc(batchQuery)).rows[0]
+  const rename = fs.renameSync
+  let moved
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    moved = to
+    rename(target, path.join(root, 'original'))
+    rename(replacement, from)
+    rename(from, to)
+  })
+  assert.ok((await rpc(remove(row.skillId))).error)
+  assert.ok(fs.existsSync(path.join(moved, 'SKILL.md')))
+  assert.ok(fs.existsSync(path.join(root, 'original/SKILL.md')))
+})
+
+test('discovery stops reading a skill root at the batch limit', async (t) => {
+  const root = home(t)
+  for (let i = 0; i < 105; i++) skill(root, '.agents/skills/demo-' + i)
+  const result = discover(root)
+  assert.equal(result.items.length, 100)
+  assert.equal((await service(root)(batchQuery)).limitReached, true)
+  assert.ok(result.skipped > 0)
+})
+
+test('reject linked or replaced marker and consume the failed handle', async (t) => {
+  const root = home(t)
+  const rpc = service(root)
+  const p = skill(root, '.gemini/skills/demo')
+  const row = (await rpc(batchQuery)).rows[0]
+  const marker = path.join(p, 'SKILL.md')
+  const original = path.join(root, 'original')
+  fs.renameSync(marker, original)
+  fs.symlinkSync(original, marker)
+  assert.ok((await rpc(remove(row.skillId))).error)
+  fs.unlinkSync(marker)
+  fs.renameSync(original, marker)
+  assert.ok((await rpc(remove(row.skillId))).error)
+  assert.ok(fs.existsSync(marker))
+})
+
+test('hidden and placeholder names keep reports without uninstall handles', async (t) => {
+  const root = home(t)
+  const rpc = service(root)
+  const hidden = ['secret-a', 'secret-b', '已隐藏'].map((name) =>
+    skill(root, '.agents/skills/' + name),
+  )
+  hidden.push(skill(root, '.gemini/skills/已隐藏'), skill(root, '.claude/skills/secret-a'))
+  const normal = skill(root, '.agents/skills/normal')
+  const batch = await rpc(batchQuery)
+  assert.doesNotMatch(JSON.stringify(batch), /secret-[ab]/)
+  const blocked = batch.rows.filter((r) => r.name === '已隐藏')
+  assert.equal(blocked.length, hidden.length)
+  for (const row of blocked) {
+    assert.equal('skillId' in row, false)
+    assert.match(row.uninstallReason, /名称/)
+    assert.equal((await rpc({ op: 'detail', id: row.id })).id, row.id)
+    assert.ok((await rpc(remove(row.id))).error)
+  }
+  const row = batch.rows.find((r) => r.name === 'normal')
+  assert.ok(row.skillId)
+  assert.ok((await rpc(remove(row.skillId))).removed)
+  assert.ok(!fs.existsSync(normal))
+  assert.ok(hidden.every((p) => fs.existsSync(p)))
+})
+
+test('duplicate visible paths block every occurrence', async (t) => {
+  const root = home(t)
+  const target = skill(root, '.agents/skills/demo')
+  const open = fs.opendirSync
+  t.mock.method(fs, 'opendirSync', (p, ...args) => {
+    if (p !== path.dirname(target)) return open(p, ...args)
+    const entries = fs.readdirSync(p, { withFileTypes: true })
+    const repeated = [...entries, ...entries]
+    return { readSync: () => repeated.shift(), closeSync() {} }
+  })
+  const { rows } = await service(root)(batchQuery)
+  assert.equal(rows.length, 2)
+  for (const row of rows) {
+    assert.equal('skillId' in row, false)
+    assert.match(row.uninstallReason, /展示路径重复/)
+  }
 })
