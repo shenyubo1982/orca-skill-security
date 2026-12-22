@@ -249,7 +249,7 @@
     $('single').onclick = () => tab(false)
     $('batch').onclick = () => tab(true)
     async function request(data, render) {
-      const controls = [...document.querySelectorAll('button,input')]
+      const controls = [...document.querySelectorAll('button,input')].filter((c) => !c.disabled)
       controls.forEach((c) => (c.disabled = true))
       $('status').textContent = '正在处理…'
       try {
@@ -257,26 +257,34 @@
           timeoutMs: 120000,
         })
         $('status').textContent = result.error || ''
-        if (!result.error) await render(result)
+        if (result.error) return false
+        await render(result)
+        return true
       } catch {
         $('status').textContent = '请求失败，请检查 worker 或稍后重试。'
+        return false
       } finally {
         controls.forEach((c) => (c.disabled = false))
       }
     }
     function rows(result) {
       list = result
+      list.checked ??= list.rows.length
       out.replaceChildren()
       add(
         out,
         'h2',
         '已检查 ' +
+          list.checked +
+          ' 项 · 剩余 ' +
           list.rows.length +
           ' 项 · 跳过 ' +
           list.skipped +
           ' · 失败 ' +
           list.failed,
       )
+      if (list.limitReached)
+        add(out, 'p', '已达到 100 项上限，结果不完整。跳过数不等于漏扫总数。')
       for (const r of list.rows) {
         const card = add(out, 'div', '', 'item'),
           btn = add(card, 'button'),
@@ -292,20 +300,33 @@
       const area = add(parent, 'div', '', 'danger')
       function reset() {
         area.replaceChildren()
-        add(area, 'button', '卸载技能').onclick = () => {
+        const button = add(area, 'button', '卸载技能')
+        if (!r.skillId || r.uninstallReason) {
+          button.disabled = true
+          add(area, 'p', r.uninstallReason || '无法安全卸载，请重新扫描。')
+          return
+        }
+        button.onclick = () => {
           area.replaceChildren()
           add(area, 'b', r.name)
           add(area, 'p', r.location + '/' + r.name)
           add(area, 'strong', '此操作将永久删除该技能目录，无法恢复')
           const actions = add(area, 'div', '', 'row')
           add(actions, 'button', '取消').onclick = reset
-          add(actions, 'button', '确认卸载', 'confirm').onclick = () => {
+          add(actions, 'button', '确认卸载', 'confirm').onclick = async () => {
             actions.remove()
-            request({ op: 'uninstall', skillId: r.skillId }, () => {
+            const ok = await request({ op: 'uninstall', skillId: r.skillId }, (result) => {
+              if (result.removed !== true) throw new Error('Unconfirmed removal')
               list.rows = list.rows.filter((x) => x.skillId !== r.skillId)
               rows(list)
               $('status').textContent = r.name + ' 已安全卸载'
             })
+            if (!ok) {
+              delete r.skillId
+              r.uninstallReason = '卸载未确认，请检查暂存目录并重新扫描。'
+              $('status').textContent = r.uninstallReason
+              reset()
+            }
           }
         }
       }

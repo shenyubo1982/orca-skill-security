@@ -205,21 +205,36 @@ export function service(home = homedir()) {
       }
       assertSafe(op === 'batch' && fields === 'op,redact,strict')
       const { items, skipped } = discover(home)
+      // Count before auditing so even a failed sibling cannot make a path unique.
+      const counts = new Map()
+      const candidates = items.map(({ p, location, name: raw }) => {
+        const name = label(raw)
+        const displayPath = location + '/' + name
+        counts.set(displayPath, (counts.get(displayPath) || 0) + 1)
+        return { p, location, name, displayPath }
+      })
       const rows = []
       let failed = 0
-      for (const { p, name, location } of items) {
+      for (const { p, name, location, displayPath } of candidates) {
         try {
           const snapshot = installation(home, p)
           const item = audit(local(p, home), strict, redact)
           cache.set(item.summary.id, item)
-          const skillId = randomUUID()
-          skills.set(skillId, { id: item.summary.id, snapshot })
-          rows.push({ ...item.summary, skillId, location, name: label(name) })
+          const row = { ...item.summary, location, name }
+          if (name === '已隐藏') {
+            row.uninstallReason = '名称已脱敏或与隐藏占位词相同，无法安全卸载。'
+          } else if (counts.get(displayPath) > 1) {
+            row.uninstallReason = '展示路径重复，无法安全卸载。'
+          } else {
+            row.skillId = randomUUID()
+            skills.set(row.skillId, { id: row.id, snapshot })
+          }
+          rows.push(row)
         } catch {
           failed++
         }
       }
-      return { rows, skipped, failed }
+      return { rows, skipped, failed, limitReached: items.length >= 100 }
     } catch {
       return { error: '无法完成操作，请核对路径、HTTPS 地址、权限或重新体检。' }
     } finally {

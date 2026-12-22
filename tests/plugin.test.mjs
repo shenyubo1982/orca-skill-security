@@ -256,11 +256,12 @@ test('swap at rename boundary never recursively deletes a replacement', async (t
   assert.ok(fs.existsSync(path.join(root, 'original/SKILL.md')))
 })
 
-test('discovery stops reading a skill root at the batch limit', (t) => {
+test('discovery stops reading a skill root at the batch limit', async (t) => {
   const root = home(t)
   for (let i = 0; i < 105; i++) skill(root, '.agents/skills/demo-' + i)
   const result = discover(root)
   assert.equal(result.items.length, 100)
+  assert.equal((await service(root)(batchQuery)).limitReached, true)
   assert.ok(result.skipped > 0)
 })
 
@@ -278,4 +279,47 @@ test('reject linked or replaced marker and consume the failed handle', async (t)
   fs.renameSync(original, marker)
   assert.ok((await rpc(remove(row.skillId))).error)
   assert.ok(fs.existsSync(marker))
+})
+
+test('hidden and placeholder names keep reports without uninstall handles', async (t) => {
+  const root = home(t)
+  const rpc = service(root)
+  const hidden = ['secret-a', 'secret-b', '已隐藏'].map((name) =>
+    skill(root, '.agents/skills/' + name),
+  )
+  hidden.push(skill(root, '.gemini/skills/已隐藏'), skill(root, '.claude/skills/secret-a'))
+  const normal = skill(root, '.agents/skills/normal')
+  const batch = await rpc(batchQuery)
+  assert.doesNotMatch(JSON.stringify(batch), /secret-[ab]/)
+  const blocked = batch.rows.filter((r) => r.name === '已隐藏')
+  assert.equal(blocked.length, hidden.length)
+  for (const row of blocked) {
+    assert.equal('skillId' in row, false)
+    assert.match(row.uninstallReason, /名称/)
+    assert.equal((await rpc({ op: 'detail', id: row.id })).id, row.id)
+    assert.ok((await rpc(remove(row.id))).error)
+  }
+  const row = batch.rows.find((r) => r.name === 'normal')
+  assert.ok(row.skillId)
+  assert.ok((await rpc(remove(row.skillId))).removed)
+  assert.ok(!fs.existsSync(normal))
+  assert.ok(hidden.every((p) => fs.existsSync(p)))
+})
+
+test('duplicate visible paths block every occurrence', async (t) => {
+  const root = home(t)
+  const target = skill(root, '.agents/skills/demo')
+  const open = fs.opendirSync
+  t.mock.method(fs, 'opendirSync', (p, ...args) => {
+    if (p !== path.dirname(target)) return open(p, ...args)
+    const entries = fs.readdirSync(p, { withFileTypes: true })
+    const repeated = [...entries, ...entries]
+    return { readSync: () => repeated.shift(), closeSync() {} }
+  })
+  const { rows } = await service(root)(batchQuery)
+  assert.equal(rows.length, 2)
+  for (const row of rows) {
+    assert.equal('skillId' in row, false)
+    assert.match(row.uninstallReason, /展示路径重复/)
+  }
 })
