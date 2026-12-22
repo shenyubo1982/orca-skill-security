@@ -1,0 +1,224 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { homedir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { checked, local, discover, download } from './sources.mjs'
+import { analyze } from './src/rules.mjs'
+import { score } from './src/scorer.mjs'
+import { guidance, checklist, decisionFor } from './src/plain-zh.mjs'
+import { html } from './src/report-html.mjs'
+import { assertSafe } from './src/archive.mjs'
+
+function label(name) {
+  return /^[\p{L}\d_.-]{1,48}$/u.test(name) &&
+    !/(token|secret|password|gh[pousr]_|sk-|[a-z0-9]{20})/i.test(name)
+    ? name
+    : '已隐藏'
+}
+function evidence(f) {
+  // Extract only fixed indicators, never arbitrary matches or surrounding text.
+  const indicators = [
+    'ignore previous',
+    '不要告诉',
+    '<!--',
+    'curl',
+    'wget',
+    'eval',
+    'base64',
+    'process.env',
+    'os.getenv',
+    'sudo',
+    'postinstall',
+    'https://',
+    'http://',
+    'rm -rf',
+  ]
+  const found = indicators.filter((x) =>
+    f.evidenceSnippet.toLowerCase().includes(x),
+  )
+  if (f.ruleId === 'PI-HIDDEN')
+    found.push(...(f.evidenceSnippet.match(/^U\+[0-9A-F]{4,6}\b/) || []))
+  return (
+    (found.length ? found.join(' · ') : guidance[f.ruleId].plainTitle) +
+    '（原文已隐藏）'
+  )
+}
+function questions(report) {
+  const c = report.capabilities
+  const [, net, creds, exec, files] = [
+    null,
+    ...checklist(report).map((x) => x[1]),
+  ]
+  const hidden = [
+    ...new Set(
+      report.findings
+        .filter((f) => f.category === 'PI')
+        .map((f) => guidance[f.ruleId].plainTitle),
+    ),
+  ]
+  return [
+    [
+      '文件系统',
+      c.sensitivePaths.length ? '涉及敏感路径，请核对读写范围' : files,
+    ],
+    ['网络访问', net],
+    [
+      '凭据与环境变量',
+      c.envVars.length ? '出现环境变量，请核对授权范围' : creds,
+    ],
+    ['隐藏指令与提示注入', hidden.join('，') || '未发现越权或隐藏指令'],
+    [
+      '安装与执行脚本',
+      c.executables.length ? '存在可执行文件，请核对用途' : exec,
+    ],
+  ]
+}
+export function audit(input, strict, redact) {
+  if (!input.files.length && !input.issues.length)
+    input.issues.push({ ruleId: 'SC-UNSAFE', file: 'input' })
+  const { capabilities, findings } = analyze(input)
+  const rating = score(findings)
+  const blocked =
+    rating.verdict === 'BLOCK' || (strict && rating.verdict === 'WARN')
+  const action = blocked
+    ? '阻止安装'
+    : rating.verdict === 'WARN'
+      ? '人工复核'
+      : '核对来源'
+  // Store only an allowlisted, anonymized snapshot. Never trust report data from the panel.
+  const aliases = new Map()
+  function alias(file) {
+    if (!aliases.has(file))
+      aliases.set(
+        file,
+        '文件 #' +
+          (aliases.size + 1) +
+          (/\.(md|js|ts|sh|py|json|mjs|txt|yaml)$/i.exec(file)?.[0] || ''),
+      )
+    return aliases.get(file)
+  }
+  const files = input.files.map(({ file, type, size, mode }) => ({
+    file: alias(file),
+    type,
+    size,
+    mode,
+    sha256: '已隐藏',
+  }))
+  for (const list of [
+    ...Object.values(capabilities.networkDomains),
+    ...Object.values(capabilities).filter(Array.isArray),
+  ]) {
+    if (list.length)
+      list.splice(0, list.length, '已隐藏 ' + list.length + ' 项')
+  }
+  const report = {
+    ...rating,
+    action,
+    target: '技能体检',
+    metadata: { name: '技能体检', description: '已强制脱敏' },
+    excludedCount: input.excluded.length,
+    files,
+    capabilities,
+    findings: findings.map((f) => ({
+      ...f,
+      file: alias(f.file),
+      evidenceSnippet: evidence(f),
+    })),
+  }
+  const summary = {
+    id: randomUUID(),
+    score: rating.score,
+    badge: blocked
+      ? '强烈拦截'
+      : rating.verdict === 'WARN'
+        ? '谨慎检查'
+        : '放心装',
+  }
+  const view = {
+    ...summary,
+    reason: decisionFor(report)[1],
+    checks: questions(report),
+    total: files.length,
+    findings: report.findings.map((f, i) => ({
+      ...f,
+      ...guidance[f.ruleId],
+      file:
+        redact || f.ruleId === 'SC-PRIVATE'
+          ? f.file
+          : label(path.basename(findings[i].file)),
+    })),
+  }
+  return { summary, view, report }
+}
+export function service(home = homedir()) {
+  const cache = new Map()
+  let busy = false
+  return async (q) => {
+    if (busy) return { error: '正在体检，请稍候' }
+    busy = true
+    try {
+      assertSafe(
+        q &&
+          Object.getPrototypeOf(q) === Object.prototype &&
+          typeof q.op === 'string',
+      )
+      const { op, target, strict, redact, id } = q
+      const fields = Object.keys(q).sort().join(',')
+      if (op === 'detail' || op === 'export') {
+        assertSafe(
+          fields === 'id,op' && typeof id === 'string' && cache.has(id),
+        )
+        const item = cache.get(id)
+        if (op === 'detail') return item.view
+        checked(home)
+        const file = 'skill-security-' + randomUUID() + '.html'
+        fs.writeFileSync(path.join(home, file), html(item.report), {
+          flag: 'wx',
+          mode: 0o600,
+        })
+        return { saved: '~/' + file }
+      }
+      assertSafe(typeof strict === 'boolean' && typeof redact === 'boolean')
+      if (op === 'scan') {
+        assertSafe(
+          fields === 'op,redact,strict,target' &&
+            typeof target === 'string' &&
+            target.length <= 4096 &&
+            !/[\x00-\x1f]/.test(target),
+        )
+        const item = audit(
+          /^https:/i.test(target)
+            ? await download(target)
+            : local(target, home),
+          strict,
+          redact,
+        )
+        cache.clear()
+        cache.set(item.summary.id, item)
+        return item.view
+      }
+      assertSafe(op === 'batch' && fields === 'op,redact,strict')
+      const { items, skipped } = discover(home)
+      cache.clear()
+      const rows = []
+      let failed = 0
+      for (const { p, name, location } of items) {
+        try {
+          const item = audit(local(p, home), strict, redact)
+          cache.set(item.summary.id, item)
+          rows.push({ ...item.summary, location, name: label(name) })
+        } catch {
+          failed++
+        }
+      }
+      return { rows, skipped, failed }
+    } catch {
+      return { error: '无法完成操作，请核对路径、HTTPS 地址、权限或重新体检。' }
+    } finally {
+      busy = false
+    }
+  }
+}
+export default function activate(host) {
+  host.panels.handle('audit', service())
+}

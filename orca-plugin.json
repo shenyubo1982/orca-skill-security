@@ -1,0 +1,22 @@
+{
+  "manifestVersion": 2,
+  "publisher": "shenyubo1982",
+  "id": "skill-security",
+  "name": "技能安全体检",
+  "description": "安装前静态检查技能包，手动复查本机技能并导出脱敏报告。",
+  "version": "1.0.0",
+  "execution": "trusted-worker",
+  "engines": { "orca": ">=1.4.316" },
+  "main": "main.mjs",
+  "capabilities": [],
+  "contributes": {
+    "panels": [
+      {
+        "id": "audit",
+        "title": "技能安全体检",
+        "ui": "html",
+        "entry": "panel.html"
+      }
+    ]
+  }
+}

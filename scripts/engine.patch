@@ -1,0 +1,109 @@
+diff --git a/src/archive.mjs b/src/archive.mjs
+index dbb9431..f67fdab 100644
+--- a/src/archive.mjs
++++ b/src/archive.mjs
+@@ -125,7 +125,7 @@ function tar(raw, add) {
+   assertSafe(false)
+ }
+ // Validate the complete manifest before opening any ZIP payload. Never materialize paths.
+-export function unpack(buffer, tgz) {
++export function unpack(buffer, tgz, skip = () => false) {
+   const entries = new Map()
+   let bytes = 0
+   ;(tgz ? tar : zip)(buffer, (name, dir, size, mode, read) => {
+@@ -148,6 +148,7 @@ export function unpack(buffer, tgz) {
+       assertSafe(entries.get(parts.join('/'))?.dir !== false)
+       parts.pop()
+     }
++    if (skip(name)) continue
+     const data = read()
+     if (!dir) result.push([name, data, mode])
+   }
+diff --git a/src/loader.mjs b/src/loader.mjs
+index b60761b..cf1f262 100644
+--- a/src/loader.mjs
++++ b/src/loader.mjs
+@@ -157,7 +157,7 @@ function readRegular(p, st) {
+   try {
+     const now = fs.fstatSync(fd)
+     assertSafe(
+-      now.isFile() &&
++      now.isFile() && now.nlink === 1 &&
+         now.ino === st.ino &&
+         now.dev === st.dev &&
+         now.size === st.size,
+@@ -185,6 +185,7 @@ export function load(
+   target,
+   git = false,
+   {
++    remote,
+     subpath,
+     followRootSymlink = false,
+     revision = false,
+@@ -223,20 +224,18 @@ export function load(
+     if (!name.startsWith(prefix)) return
+     found = true
+     const file = name.slice(prefix.length)
++    if (privateName(name)) return problem('SC-PRIVATE', name)
+     if (vendored(name)) {
+       excluded.push(file)
+       return
+     }
+-    if (
+-      /(^|\/)(?:\.env(?:\.(?!example$)[^/]+)?|\.git-credentials|id_(?:rsa|ed25519)|\.npmrc|\.netrc)$/i.test(
+-        name,
+-      )
+-    ) {
+-      problem('SC-PRIVATE', name)
+-      return
+-    }
+     queue.push({ file, size, mode, read })
+   }
++  function skipPrivate(name) {
++    if (!privateName(name)) return false
++    problem('SC-PRIVATE', name)
++    return true
++  }
+   function local() {
+     let root = path.resolve(target)
+     function check(p, follow) {
+@@ -258,7 +257,10 @@ export function load(
+     function walk(p, depth) {
+       const name = path.relative(root, p) || path.basename(p)
+       assertSafe(++nodes <= MAX_ENTRIES && depth <= 80)
++      if (depth && path.basename(p).toLowerCase() === '.git') return
++      if (privateName(name)) return problem('SC-PRIVATE', name)
+       const st = fs.lstatSync(p)
++      if (st.isFile() && st.nlink !== 1) return problem('SC-LINK', name)
+       if (st.isSymbolicLink()) return problem('SC-LINK', name)
+       const rp = fs.realpathSync(p)
+       assertSafe(rp === real || rp.startsWith(real + path.sep))
+@@ -288,7 +290,7 @@ export function load(
+         try {
+           for (const [f, b, mode] of unpack(
+             readRegular(p, st),
+-            /\.(tar\.gz|tgz)$/i.test(name),
++            /\.(tar\.gz|tgz)$/i.test(name), skipPrivate,
+           ))
+             add(f, b.length, mode, () => b)
+         } catch {
+@@ -341,7 +343,10 @@ export function load(
+   try {
+     if (git) commit = gitFiles(target, add, problem, revision, consume)
+     else {
+-      local()
++      if (!remote) local()
++      else if (remote.document) add('SKILL.md', remote.bytes.length, null, () => remote.bytes)
++      else for (const [name, bytes, mode] of unpack(remote.bytes, remote.tgz, skipPrivate))
++        add(name, bytes.length, mode, () => bytes)
+       consume()
+     }
+   } catch (e) {
+@@ -369,3 +374,7 @@ export function ownership(entries) {
+     }
+   }
+ }
++
++export function privateName(name) {
++  return /(?:^|[\\/])(?:\.env[^/]*|\.git|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519|ed448).*|[^/]*(?:cookie|private[-_]?key|credentials|\.(?:pem|key|p12|pfx|ppk|jks|keystore)\b)[^/]*)(?:[\\/]|$)/i.test(name.normalize('NFKC'))
++}
