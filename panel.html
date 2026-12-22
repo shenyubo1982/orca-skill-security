@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+  />
+  <title>技能安全体检</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --ink: var(--orca-foreground, light-dark(#182a30, #e4eeee));
+      --muted: var(--orca-muted-foreground, light-dark(#51666c, #a6b8bc));
+      --line: var(--orca-border, light-dark(#dae2e4, #334447));
+      --brand: light-dark(#006e63, #67ddc8);
+    }
+    body {
+      font: 14px/1.55 system-ui;
+      color: var(--ink);
+      margin: 18px auto;
+      padding: 0 16px;
+      max-width: 580px;
+      overflow-wrap: anywhere;
+    }
+    header,
+    nav,
+    label,
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    svg {
+      width: 32px;
+      color: var(--brand);
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: 18px;
+    }
+    h2 {
+      font-size: 15px;
+      margin: 18px 0 8px;
+    }
+    small,
+    p,
+    #status {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    nav {
+      margin: 18px 0 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    button,
+    #target {
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 9px;
+      box-sizing: border-box;
+      width: 100%;
+    }
+    button,
+    summary,
+    label {
+      cursor: pointer;
+    }
+    button:hover {
+      background: color-mix(in srgb, var(--brand) 9%, transparent);
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+    nav button {
+      border: 0;
+      border-radius: 0;
+      color: var(--muted);
+    }
+    nav [aria-pressed='true'] {
+      color: var(--brand);
+      border-bottom: 2px solid;
+      font-weight: 650;
+    }
+    #target {
+      margin: 6px 0;
+      font-size: 13px;
+    }
+    label {
+      justify-content: space-between;
+      margin: 10px 0;
+      font-size: 13px;
+    }
+    input[type='checkbox'] {
+      appearance: none;
+      background: #88959b;
+      width: 32px;
+      height: 18px;
+      border-radius: 20px;
+      margin: 0;
+      cursor: pointer;
+    }
+    input:checked,
+    #run {
+      background: #00796c;
+      color: white;
+    }
+    input[type='checkbox']:before {
+      content: '';
+      display: block;
+      background: white;
+      width: 14px;
+      height: 14px;
+      margin: 2px;
+      border-radius: 50%;
+    }
+    input:checked:before {
+      transform: translateX(14px);
+    }
+    #run {
+      border: 0;
+      font-weight: 650;
+      margin: 4px 0 8px;
+    }
+    #run:hover {
+      background: #00665c;
+    }
+    #status {
+      margin: 8px 0;
+      color: var(--brand);
+    }
+    article,
+    .item {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px;
+      margin: 8px 0;
+      text-align: left;
+    }
+    .row {
+      justify-content: space-between;
+    }
+    .row strong {
+      font-size: 18px;
+    }
+    .row b {
+      white-space: nowrap;
+    }
+    [data-tone='强烈拦截'] {
+      color: light-dark(#b93434, #ff9790);
+    }
+    [data-tone='谨慎检查'] {
+      color: light-dark(#955900, #ffc478);
+    }
+    [data-tone='放心装'] {
+      color: var(--brand);
+    }
+    article p {
+      margin-top: 6px;
+      color: inherit;
+    }
+    section,
+    details {
+      border-top: 1px solid var(--line);
+      padding: 9px 0;
+      font-size: 13px;
+    }
+    details p {
+      margin-top: 5px;
+    }
+  </style>
+  <header>
+    <svg
+      viewBox="0 0 32 34"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2.5"
+      stroke-linejoin="round"
+    >
+      <path d="M16 2L29 7V15Q29 25 16 32Q3 25 3 15V7Z" />
+      <path d="M9 16L14 21L23 11" />
+    </svg>
+    <div>
+      <h1>技能安全体检</h1>
+      <p>只读静态分析 · 不运行技能</p>
+    </div>
+  </header>
+  <nav>
+    <button id="single" aria-pressed="true">装前体检</button
+    ><button id="batch" aria-pressed="false">已安装技能</button>
+  </nav>
+  <div id="source">
+    <b>技能来源</b
+    ><input
+      id="target"
+      aria-label="技能来源"
+      placeholder="GitHub 仓库、HTTPS 链接或本地绝对路径"
+    />
+    <p>支持目录、SKILL.md 直链及 zip / tar.gz / tgz / skill 包</p>
+  </div>
+  <p id="scope" hidden>
+    手动检查 Orca 各 bot、Agents、Claude 和 Gemini 的技能目录。缺失目录会跳过。
+  </p>
+  <label
+    >严格门禁 · 有警告也拦截<input id="strict" type="checkbox" checked
+  /></label>
+  <label
+    >自动脱敏 · 隐藏文件名<input id="redact" type="checkbox" checked
+  /></label>
+  <button id="run">开始体检</button>
+  <p>风险分越高越危险。静态检查无法保证绝对安全。</p>
+  <div id="status" role="status"></div>
+  <main></main>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      out = document.querySelector('main')
+    let batch = false,
+      list
+    function add(parent, tag, text, cls) {
+      const el = document.createElement(tag)
+      if (text) el.textContent = text
+      if (cls) el.className = cls
+      parent.append(el)
+      return el
+    }
+    function tab(value) {
+      batch = value
+      $('source').hidden = value
+      $('scope').hidden = !value
+      $('single').setAttribute('aria-pressed', !value)
+      $('batch').setAttribute('aria-pressed', value)
+      $('run').textContent = value ? '扫描已安装技能' : '开始体检'
+      out.replaceChildren()
+      $('status').textContent = ''
+    }
+    $('single').onclick = () => tab(false)
+    $('batch').onclick = () => tab(true)
+    async function request(data, render) {
+      const controls = [...document.querySelectorAll('button,input')]
+      controls.forEach((c) => (c.disabled = true))
+      $('status').textContent = '正在处理…'
+      try {
+        const result = await orca.plugin.request('audit', data, {
+          timeoutMs: 120000,
+        })
+        $('status').textContent = result.error || ''
+        if (!result.error) render(result)
+      } catch {
+        $('status').textContent = '请求失败，请检查 worker 或稍后重试。'
+      } finally {
+        controls.forEach((c) => (c.disabled = false))
+      }
+    }
+    function rows(result) {
+      list = result
+      out.replaceChildren()
+      add(
+        out,
+        'h2',
+        '已检查 ' +
+          list.rows.length +
+          ' 项 · 跳过 ' +
+          list.skipped +
+          ' · 失败 ' +
+          list.failed,
+      )
+      for (const r of list.rows) {
+        const btn = add(out, 'button', '', 'item'),
+          row = add(btn, 'div', '', 'row')
+        add(row, 'b', r.name)
+        add(row, 'b', r.badge + ' ' + r.score).dataset.tone = r.badge
+        add(btn, 'small', r.location + '/…')
+        btn.onclick = () => request({ op: 'detail', id: r.id }, report)
+      }
+    }
+    function report(r) {
+      out.replaceChildren()
+      if (batch)
+        add(out, 'button', '‹ 返回列表').onclick = () => {
+          $('status').textContent = ''
+          rows(list)
+        }
+      const box = add(out, 'article'),
+        row = add(box, 'div', '', 'row')
+      row.dataset.tone = r.badge
+      add(row, 'strong', r.badge)
+      add(row, 'b', '风险分 ' + r.score + ' / 100')
+      add(box, 'p', r.reason)
+      add(box, 'small', r.total + ' 个文件 · ' + r.findings.length + ' 条发现')
+      add(out, 'button', '导出脱敏 HTML 报告').onclick = () =>
+        request(
+          { op: 'export', id: r.id },
+          (x) => ($('status').textContent = '已保存至 ' + x.saved),
+        )
+      add(out, 'h2', '五项检查')
+      for (const [name, value] of r.checks) {
+        const section = add(out, 'section')
+        add(section, 'b', name)
+        add(section, 'p', value)
+      }
+      if (r.findings.length) add(out, 'h2', '证据与建议')
+      for (const f of r.findings) {
+        const d = add(out, 'details')
+        add(d, 'summary', f.severity + ' · ' + f.ruleId + ' · ' + f.plainTitle)
+        add(d, 'small', f.file + ' · L' + f.line + ' · ' + f.evidenceSnippet)
+        add(d, 'p', f.plainWhy)
+        add(d, 'p', f.plainAction)
+      }
+    }
+    $('run').onclick = () => {
+      out.replaceChildren()
+      const flags = { strict: $('strict').checked, redact: $('redact').checked }
+      if (batch) return request({ op: 'batch', ...flags }, rows)
+      const target = $('target').value.trim()
+      if (!target) {
+        $('status').textContent = '请输入技能来源'
+        return
+      }
+      request({ op: 'scan', target, ...flags }, report)
+    }
+  </script>
+</html>
