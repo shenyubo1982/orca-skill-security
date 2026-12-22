@@ -175,6 +175,12 @@
     details p {
       margin-top: 5px;
     }
+    .danger { margin: 8px 0; color: light-dark(#ad2525, #ff9790) }
+    .danger strong { display: block; margin: 8px 0 }
+    .confirm { background: #ad2525; color: white }
+    .confirm:hover { background: #8d2020 }
+    textarea { width: 100%; box-sizing: border-box; height: 110px }
+    .item button:first-child { text-align: left }
   </style>
   <header>
     <svg
@@ -251,7 +257,7 @@
           timeoutMs: 120000,
         })
         $('status').textContent = result.error || ''
-        if (!result.error) render(result)
+        if (!result.error) await render(result)
       } catch {
         $('status').textContent = '请求失败，请检查 worker 或稍后重试。'
       } finally {
@@ -272,12 +278,84 @@
           list.failed,
       )
       for (const r of list.rows) {
-        const btn = add(out, 'button', '', 'item'),
+        const card = add(out, 'div', '', 'item'),
+          btn = add(card, 'button'),
           row = add(btn, 'div', '', 'row')
         add(row, 'b', r.name)
         add(row, 'b', r.badge + ' ' + r.score).dataset.tone = r.badge
         add(btn, 'small', r.location + '/…')
+        removal(card, r)
         btn.onclick = () => request({ op: 'detail', id: r.id }, report)
+      }
+    }
+    function removal(parent, r) {
+      const area = add(parent, 'div', '', 'danger')
+      function reset() {
+        area.replaceChildren()
+        add(area, 'button', '卸载技能').onclick = () => {
+          area.replaceChildren()
+          add(area, 'b', r.name)
+          add(area, 'p', r.location + '/' + r.name)
+          add(area, 'strong', '此操作将永久删除该技能目录，无法恢复')
+          const actions = add(area, 'div', '', 'row')
+          add(actions, 'button', '取消').onclick = reset
+          add(actions, 'button', '确认卸载', 'confirm').onclick = () => {
+            actions.remove()
+            request({ op: 'uninstall', skillId: r.skillId }, () => {
+              list.rows = list.rows.filter((x) => x.skillId !== r.skillId)
+              rows(list)
+              $('status').textContent = r.name + ' 已安全卸载'
+            })
+          }
+        }
+      }
+      reset()
+    }
+    async function download({ filename, html }, fallback) {
+      fallback.replaceChildren()
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+      if (window.showSaveFilePicker) {
+        try {
+          const handle = await window.showSaveFilePicker({
+            suggestedName: filename,
+            types: [{ description: 'HTML 报告', accept: { 'text/html': ['.html'] } }],
+          })
+          const stream = await handle.createWritable()
+          await stream.write(blob)
+          await stream.close()
+          $('status').textContent = '已保存脱敏报告'
+          return
+        } catch {
+          // Cancellation and sandbox restrictions both use browser download.
+        }
+      }
+      const link = add(fallback, 'a')
+      try {
+        const url = URL.createObjectURL(blob)
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+        link.href = url
+        link.download = filename
+        link.click()
+        $('status').textContent = '已请求下载，请检查下载列表。'
+      } catch {
+        $('status').textContent = '下载不可用，请复制 HTML 源码。'
+      } finally {
+        link.remove()
+      }
+      const details = add(fallback, 'details')
+      add(details, 'summary', '未收到下载？复制 HTML 源码')
+      const source = add(details, 'textarea')
+      source.readOnly = true
+      source.value = html
+      source.setAttribute('aria-label', '脱敏 HTML 源码')
+      add(details, 'button', '复制 HTML 源码').onclick = async () => {
+        source.select()
+        try {
+          await navigator.clipboard.writeText(html)
+          $('status').textContent = '已复制脱敏 HTML 源码'
+        } catch {
+          $('status').textContent = '已选中源码，请按 Ctrl+C 或 ⌘C 复制。'
+        }
       }
     }
     function report(r) {
@@ -294,11 +372,11 @@
       add(row, 'b', '风险分 ' + r.score + ' / 100')
       add(box, 'p', r.reason)
       add(box, 'small', r.total + ' 个文件 · ' + r.findings.length + ' 条发现')
-      add(out, 'button', '导出脱敏 HTML 报告').onclick = () =>
-        request(
-          { op: 'export', id: r.id },
-          (x) => ($('status').textContent = '已保存至 ' + x.saved),
-        )
+      const save = add(out, 'button', '下载脱敏 HTML 报告')
+      const fallback = add(out, 'div')
+      save.onclick = () =>
+        request({ op: 'exportReport', id: r.id }, (data) => download(data, fallback))
+      if (batch) removal(out, list.rows.find((x) => x.id === r.id))
       add(out, 'h2', '五项检查')
       for (const [name, value] of r.checks) {
         const section = add(out, 'section')
