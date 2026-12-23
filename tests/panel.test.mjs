@@ -38,6 +38,7 @@ function panel(request, clipboard) {
   ids.get('batch').onclick()
   return {
     status: ids.get('status'),
+    saveSettings: document.getElementById('saveSettings'),
     saveDir: document.getElementById('saveDir'),
     resetDir: ids.get('resetDir'),
     scan: ids.get('run').onclick,
@@ -78,8 +79,8 @@ for (const outcome of ['error', 'timeout', 'success']) {
   })
 }
 
-async function reportPanel(result, clipboard) {
-  const rpc = service()
+async function reportPanel(result, clipboard, platform = 'darwin') {
+  const rpc = service(undefined, platform)
   const view = await rpc({ op: 'scan', strict: true, redact: false,
     target: fileURLToPath(new URL('./fixtures/hidden-note', import.meta.url)) })
   const calls = []
@@ -92,6 +93,12 @@ async function reportPanel(result, clipboard) {
   }, clipboard)
   await ui.scan()
   await ui.find('demo').parent.parent.onclick()
+  assert.equal(ui.saveSettings.hidden, platform === 'win32')
+  if (platform === 'win32') {
+    assert.equal(ui.find('下载脱敏 HTML 报告'), undefined)
+    assert.deepEqual(calls, [])
+    return ui
+  }
   const input = ui.saveDir
   input.value = '~/Reports'
   await ui.find('下载脱敏 HTML 报告').onclick()
@@ -122,4 +129,12 @@ test('failed download still allows copying only the redacted HTML', async () => 
   const manual = await reportPanel({ error })
   await manual.find('复制脱敏 HTML 源码').onclick()
   assert.match(manual.status.textContent, /已选中源码/)
+})
+
+test('Windows report offers manual redacted export without a direct save', async () => {
+  let content
+  const ui = await reportPanel(null, { writeText(value) { content = value } }, 'win32')
+  await ui.find('复制脱敏 HTML 源码').onclick()
+  assert.match(content, /已强制脱敏/)
+  assert.doesNotMatch(content, /hidden-note|SKILL\.md/)
 })

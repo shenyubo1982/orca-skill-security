@@ -161,12 +161,15 @@ function exportSnapshot(item) {
   return { filename: 'skill-security-' + item.summary.id + '.html', html: content }
 }
 
+const supportsDirectSave = (platform) => platform === 'darwin' || platform === 'linux'
+
 export function saveReport(home, { html }, saveDir = '', platform = process.platform, io = fs) {
-  const windows = platform === 'win32'
-  const paths = windows ? path.win32 : path.posix
+  // Node on Windows cannot create relative to a verified directory handle.
+  // Reject before even resolving a destination, including the default path.
+  assertSafe(supportsDirectSave(platform))
+  const paths = path.posix
   const stat = (name) => io.lstatSync(name, { bigint: true })
   const same = (a, b) => a.ino !== 0n && a.ino === b.ino && a.dev === b.dev
-  const canonical = (name) => windows ? name[0].toUpperCase() + name.slice(1) : name
   assertSafe(typeof saveDir === 'string' && !/[\x00-\x1f\x7f-\x9f]/.test(saveDir))
   let dir, initial, prefix
   if (saveDir === '') {
@@ -184,13 +187,7 @@ export function saveReport(home, { html }, saveDir = '', platform = process.plat
     const relative = saveDir.startsWith('~/')
     const raw = relative ? saveDir.slice(2) : saveDir
     assertSafe(!raw.split(/[\\/]/).includes('..'))
-    if (windows) {
-      assertSafe(relative || /^[a-z]:[\\/]/i.test(raw))
-      const tail = relative ? raw : raw.slice(3)
-      assertSafe(!tail.includes(':') && !tail.split(/[\\/]/).some(part => /[. ]$/.test(part) && part !== '.'))
-    } else {
-      assertSafe((relative || paths.isAbsolute(raw)) && !raw.includes('\\'))
-    }
+    assertSafe((relative || paths.isAbsolute(raw)) && !raw.includes('\\'))
     dir = paths.resolve(relative ? paths.join(home, raw) : raw)
     prefix = dir + paths.sep
     initial = stat(dir)
@@ -214,20 +211,19 @@ export function saveReport(home, { html }, saveDir = '', platform = process.plat
       const current = stat(name)
       assertSafe(current.isDirectory() && !current.isSymbolicLink() && same(entry, current))
     }
-    assertSafe(canonical(io.realpathSync.native(dir)) === canonical(dir))
+    assertSafe(io.realpathSync.native(dir) === dir)
   }
   checkDirectory()
   const c = io.constants
   const exclusive = c.O_WRONLY | c.O_CREAT | c.O_EXCL
   function write(destination, flags) {
-    const fd = windows ? io.openSync(destination, flags) : io.openSync(destination, flags, 0o600)
+    const fd = io.openSync(destination, flags, 0o600)
     try {
       function verify() {
         const opened = io.fstatSync(fd, { bigint: true })
         const named = stat(file)
         assertSafe(opened.isFile() && opened.nlink === 1n && named.isFile() &&
           !named.isSymbolicLink() && same(opened, named))
-        if (windows) assertSafe(canonical(io.realpathSync.native(file)) === canonical(file))
         checkDirectory()
         return opened.size
       }
@@ -239,7 +235,6 @@ export function saveReport(home, { html }, saveDir = '', platform = process.plat
       io.closeSync(fd)
     }
   }
-  if (windows) return write(file, exclusive)
   // Darwin O_NOFOLLOW_ANY also rejects links in parent components.
   const noLinks = platform === 'darwin' ? 0x20000000 : c.O_NOFOLLOW
   const directory = io.openSync(dir, c.O_RDONLY | c.O_DIRECTORY | noLinks)
@@ -255,7 +250,9 @@ export function saveReport(home, { html }, saveDir = '', platform = process.plat
   }
 }
 
-export function service(home = homedir()) {
+export function service(home = homedir(), platform = process.platform) {
+  const manual = !supportsDirectSave(platform)
+  const view = (item) => manual ? { ...item.view, manualExport: true } : item.view
   const cache = new Map()
   const skills = new Map()
   let busy = false
@@ -281,8 +278,9 @@ export function service(home = homedir()) {
       }
       if (op === 'saveReportToDownloads') {
         assertSafe(['op,reportId', 'op,reportId,saveDir'].includes(fields) && typeof q.reportId === 'string' && cache.has(q.reportId))
+        if (manual) return { error: '当前系统不支持安全直存，请复制脱敏 HTML 源码并手动保存为 UTF-8 的 .html 文件。' }
         try {
-          return saveReport(home, exportSnapshot(cache.get(q.reportId)), q.saveDir)
+          return saveReport(home, exportSnapshot(cache.get(q.reportId)), q.saveDir, platform)
         } catch (error) {
           const reason = error.code === 'ENOSPC' ? '磁盘空间不足' : '请检查目录和写入权限'
           return { error: '保存失败，' + reason + '。请检查保存目录是否残留半成品。请修改为已有、无链接且可写的绝对目录或 ~/ 路径，或恢复默认。' }
@@ -291,7 +289,7 @@ export function service(home = homedir()) {
       if (op === 'detail' || op === 'exportReport') {
         assertSafe(fields === 'id,op' && typeof id === 'string' && cache.has(id))
         const item = cache.get(id)
-        if (op === 'detail') return item.view
+        if (op === 'detail') return view(item)
         return exportSnapshot(item)
       }
       assertSafe(typeof strict === 'boolean' && typeof redact === 'boolean')
@@ -313,7 +311,7 @@ export function service(home = homedir()) {
           redact,
         )
         cache.set(item.summary.id, item)
-        return item.view
+        return view(item)
       }
       assertSafe(op === 'batch' && fields === 'op,redact,strict')
       const { items, skipped } = discover(home)
