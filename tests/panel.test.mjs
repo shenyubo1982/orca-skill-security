@@ -8,13 +8,12 @@ import { fileURLToPath } from 'node:url'
 const script = fs.readFileSync(new URL('../panel.html', import.meta.url), 'utf8')
   .split('<script>')[1].split('</script>')[0]
 
-function panel(request, window = {}) {
-  const clicks = []
+function panel(request, clipboard) {
   const ids = new Map()
   function element(tag) {
     return {
       tag, dataset: {}, children: [], disabled: false,
-      click() { clicks.push(this) },
+      select() { this.selected = true },
       setAttribute() {},
       append(child) {
         this.children.push(child)
@@ -35,10 +34,10 @@ function panel(request, window = {}) {
       return ids.get(id)
     },
   }
-  vm.runInNewContext(script, { document, window, TextEncoder, orca: { plugin: { request } } })
+  vm.runInNewContext(script, { document, navigator: { clipboard }, orca: { plugin: { request } } })
   ids.get('batch').onclick()
   return {
-    clicks, status: ids.get('status'),
+    status: ids.get('status'),
     scan: ids.get('run').onclick,
     find: (text) => walk(main).find((el) => el.textContent === text),
   }
@@ -77,66 +76,42 @@ for (const outcome of ['error', 'timeout', 'success']) {
   })
 }
 
-async function reportPanel(window, transform = (s) => s) {
+async function reportPanel(result, clipboard) {
   const rpc = service()
   const view = await rpc({ op: 'scan', strict: true, redact: false,
     target: fileURLToPath(new URL('./fixtures/hidden-note', import.meta.url)) })
-  const data = await rpc({ op: 'exportReport', id: view.id })
+  const calls = []
   const ui = panel(async (_, q) => {
     if (q.op === 'batch') return { rows: [{ id: view.id, name: 'demo' }] }
     if (q.op === 'detail') return view
-    if (q.op === 'saveReportToDownloads' && q.reportId === view.id)
-      return { path: '~/Downloads/demo.html', bytes: 123, message: '已脱敏' }
-    if (q.op === 'exportReport' && q.id === view.id)
-      return { ...data, html: transform(data.html) }
-    throw new Error('unexpected request')
-  }, window)
+    calls.push({ ...q })
+    if (q.op === 'saveReportToDownloads') return result
+    return rpc({ ...q })
+  }, clipboard)
   await ui.scan()
   await ui.find('demo').parent.parent.onclick()
   await ui.find('下载脱敏 HTML 报告').onclick()
-  return { ...ui, ...data }
+  assert.deepEqual(calls, [{ op: 'saveReportToDownloads', reportId: view.id }])
+  return ui
 }
 
-test('download carries a complete self-contained UTF8 report', async () => {
-  const ui = await reportPanel({ showSaveFilePicker: async () => { throw new Error('sandbox') } })
-  const [link] = ui.clicks
-  assert.equal(link.download, ui.filename)
-  assert.match(link.href, /^data:text\/html;charset=utf-8,/)
-  const content = decodeURIComponent(link.href.split(',')[1])
-  assert.equal(content, ui.html)
+test('download goes directly to worker and reports verified size', async () => {
+  assert.doesNotMatch(script, /showSaveFilePicker|\.download\b|data:text\/html|createObjectURL/)
+  const ui = await reportPanel({ path: '~/Downloads/demo.html', bytes: 123, message: '已脱敏' })
+  assert.equal(ui.status.textContent, '已脱敏 · ~/Downloads/demo.html · 123 字节，可双击打开。')
+  const empty = await reportPanel({ path: '~/Downloads/demo.html', bytes: 0 })
+  assert.match(empty.status.textContent, /保存未确认/)
+})
+
+test('failed download still allows copying only the redacted HTML', async () => {
+  const error = '保存失败，请检查 ~/Downloads 是否残留半成品。'
+  let content
+  const ui = await reportPanel({ error }, { writeText(value) { content = value } })
+  assert.equal(ui.status.textContent, error)
+  await ui.find('复制脱敏 HTML 源码').onclick()
   assert.match(content, /^<!doctype html>.*PI-HIDDEN.*已强制脱敏.*<\/script><\/html>$/s)
   assert.doesNotMatch(content, /hidden-note|SKILL\.md|<script src|<link href/)
-  await ui.find('保存到下载文件夹').onclick()
-  assert.equal(ui.status.textContent, '已脱敏 · ~/Downloads/demo.html · 123 字节')
-})
-
-test('picker writes UTF8 and awaits close, cancellation stops and failures offer source', async () => {
-  let bytes, closed = false
-  const stream = {
-    async write(input) { bytes = input },
-    async close() { await new Promise(setImmediate); closed = true },
-  }
-  const picker = { showSaveFilePicker: async () => ({ createWritable: async () => stream }) }
-  const ui = await reportPanel(picker)
-  assert.ok(closed)
-  assert.deepEqual(bytes, new TextEncoder().encode(ui.html))
-  assert.equal(ui.clicks.length, 0)
-  stream.close = async () => { throw new Error('disk') }
-  const failed = await reportPanel(picker)
-  assert.match(failed.status.textContent, /写入失败/)
-  assert.ok(failed.find('复制 HTML 源码'))
-  const cancel = await reportPanel({ showSaveFilePicker: async () => { throw { name: 'AbortError' } } })
-  assert.match(cancel.status.textContent, /取消/)
-  assert.equal(cancel.clicks.length, 0)
-})
-
-test('reject empty or incomplete reports and offer large report fallback', async () => {
-  for (const change of [() => '', (s) => s.slice(0, -8), (s) => s.replace('已强制脱敏', '')]) {
-    const ui = await reportPanel({}, change)
-    assert.equal(ui.clicks.length, 0)
-    assert.match(ui.status.textContent, /不完整/)
-  }
-  const big = await reportPanel({}, (s) => s.replace('<main>', '<main>' + '大'.repeat(200000)))
-  assert.equal(big.clicks.length, 0)
-  assert.ok(big.find('复制 HTML 源码'))
+  const manual = await reportPanel({ error })
+  await manual.find('复制脱敏 HTML 源码').onclick()
+  assert.match(manual.status.textContent, /已选中源码/)
 })

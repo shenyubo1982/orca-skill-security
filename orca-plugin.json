@@ -4,7 +4,7 @@
   "id": "skill-security",
   "name": "Skill 健康检测",
   "description": "安装前静态检查技能包，手动复查本机技能并导出脱敏报告。",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "execution": "trusted-worker",
   "engines": { "orca": ">=1.4.316" },
   "main": "main.mjs",
