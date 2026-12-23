@@ -38,6 +38,8 @@ function panel(request, clipboard) {
   ids.get('batch').onclick()
   return {
     status: ids.get('status'),
+    saveDir: document.getElementById('saveDir'),
+    resetDir: ids.get('resetDir'),
     scan: ids.get('run').onclick,
     find: (text) => walk(main).find((el) => el.textContent === text),
   }
@@ -90,15 +92,21 @@ async function reportPanel(result, clipboard) {
   }, clipboard)
   await ui.scan()
   await ui.find('demo').parent.parent.onclick()
+  const input = ui.saveDir
+  input.value = '~/Reports'
   await ui.find('下载脱敏 HTML 报告').onclick()
-  assert.deepEqual(calls, [{ op: 'saveReportToDownloads', reportId: view.id }])
+  assert.deepEqual(calls.pop(), { op: 'saveReportToDownloads', reportId: view.id, saveDir: '~/Reports' })
+  ui.resetDir.onclick()
+  assert.equal(input.value, '')
+  await ui.find('下载脱敏 HTML 报告').onclick()
+  assert.deepEqual(calls, [{ op: 'saveReportToDownloads', reportId: view.id, saveDir: '' }])
   return ui
 }
 
 test('download goes directly to worker and reports verified size', async () => {
   assert.doesNotMatch(script, /showSaveFilePicker|\.download\b|data:text\/html|createObjectURL/)
   const ui = await reportPanel({ path: '~/Downloads/demo.html', bytes: 123, message: '已脱敏' })
-  assert.equal(ui.status.textContent, '已脱敏 · ~/Downloads/demo.html · 123 字节，可双击打开。')
+  assert.equal(ui.status.textContent, '已脱敏 · ~/Downloads/demo.html · 0.12 KB，可双击打开。')
   const empty = await reportPanel({ path: '~/Downloads/demo.html', bytes: 0 })
   assert.match(empty.status.textContent, /保存未确认/)
 })

@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { publicIP, endpoint, download, discover, local, installation } from '../sources.mjs'
-import activate, { service } from '../main.mjs'
+import activate, { service, saveReport } from '../main.mjs'
 import { load } from '../src/loader.mjs'
 import https from 'node:https'
 import { EventEmitter } from 'node:events'
@@ -324,11 +324,11 @@ test('duplicate visible paths block every occurrence', async (t) => {
   }
 })
 
-test('1.1.2 branding and plugin identity', () => {
+test('1.1.3 branding and plugin identity', () => {
   const read = (name) => fs.readFileSync(new URL('../' + name, import.meta.url), 'utf8')
   const manifest = JSON.parse(read('orca-plugin.json'))
   const pkg = JSON.parse(read('package.json'))
-  assert.equal(pkg.version, '1.1.2')
+  assert.equal(pkg.version, '1.1.3')
   assert.equal(manifest.version, pkg.version)
   assert.deepEqual(pkg.dependencies ?? {}, {})
   assert.equal(manifest.publisher + '.' + manifest.id, 'shenyubo1982.skill-security')
@@ -349,7 +349,9 @@ test('Downloads is exclusive, private, byte exact and cache scoped', async (t) =
   const { id } = await rpc(scan)
   const save = { op: 'saveReportToDownloads', reportId: id }
   const dir = path.join(root, 'Downloads')
-  assert.ok((await rpc(save)).error)
+  const fallback = await rpc(save)
+  assert.match(fallback.path, /^~\/skill-security-/)
+  assert.equal(fs.statSync(path.join(root, path.basename(fallback.path))).size, fallback.bytes)
   assert.ok(!fs.existsSync(dir))
   fs.mkdirSync(dir)
   for (const extra of [{ reportId: '../escape' }, { reportId: null }, { filename: '../x' }, { html: 'x' }])
@@ -360,7 +362,7 @@ test('Downloads is exclusive, private, byte exact and cache scoped', async (t) =
   const filename = path.basename(result.path)
   assert.match(result.message, /脱敏/)
   const file = path.join(dir, filename)
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600)
   assert.equal(result.bytes, fs.statSync(file).size)
   assert.ok(result.bytes > html.length)
   assert.deepEqual(fs.readFileSync(file), Buffer.from(html))
@@ -423,9 +425,120 @@ test('Downloads reports partial files on ENOSPC or short write', async (t) => {
     full = enospc
     const result = await rpc({ op: 'saveReportToDownloads', reportId: id })
     assert.deepEqual(Object.keys(result), ['error'])
-    assert.match(result.error, /保存失败.*~\/Downloads.*残留半成品/)
+    assert.match(result.error, /保存失败.*保存目录.*残留半成品/)
     if (full) assert.match(result.error, /磁盘空间不足/)
     assert.ok(!result.error.includes(root))
   }
   assert.equal(fs.readdirSync(dir).length, 2)
 })
+
+test('custom directory accepts absolute and home paths without fallback or creation', async (t) => {
+  const root = home(t)
+  const rpc = service(root)
+  const { id } = await rpc({ op: 'scan', target: skill(root, 'demo'), ...flags })
+  const save = (saveDir) => rpc({ op: 'saveReportToDownloads', reportId: id, saveDir })
+  const dir = path.join(root, '我的 Reports')
+  fs.mkdirSync(dir)
+  const { html } = await rpc({ op: 'exportReport', id })
+  for (const saveDir of [dir, '~/我的 Reports/']) {
+    const result = await save(saveDir)
+    assert.equal(path.dirname(result.path), dir)
+    assert.equal(fs.readFileSync(result.path, 'utf8'), html)
+    assert.equal(result.bytes, Buffer.byteLength(html))
+  }
+  const link = path.join(root, 'link')
+  fs.symlinkSync(root, link, 'junction')
+  const ordinary = path.join(root, 'Downloads')
+  fs.writeFileSync(ordinary, 'x')
+  const before = fs.readdirSync(root)
+  for (const value of ['', null, 42, {}, [], 'relative', '~', '~/missing', path.parse(root).root,
+    ordinary, link, path.join(link, '我的 Reports'), '~/demo/../我的 Reports', '~/demo\\..\\demo',
+    dir + '\0', dir + '\n', dir + '\x7f']) {
+    assert.match((await save(value)).error, /请修改/)
+  }
+  const lstat = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (name, ...args) => {
+    if (name === ordinary) throw Object.assign(Error(), { code: 'EACCES' })
+    return lstat(name, ...args)
+  })
+  assert.match((await save('')).error, /权限/)
+  assert.deepEqual(fs.readdirSync(root), before)
+  assert.equal(fs.readdirSync(dir).length, 2)
+})
+
+for (const platform of ['darwin', 'linux', 'win32']) {
+  test(platform + ' save flags, path identity, exclusive open and byte checks', () => {
+    const win = platform === 'win32'
+    const root = win ? 'c:\\Users\\demo' : '/home/demo'
+    const paths = win ? path.win32 : path.posix
+    const reports = paths.join(root, 'Reports')
+    const html = '脱敏'
+    function simulate(fault, input = '~/Reports') {
+      const downloads = paths.join(root, 'Downloads')
+      const dir = input ? reports : fault === 'missing' ? root : downloads
+      let size = 0n, created = false, writes = 0
+      const opens = [], closed = []
+      const entry = (file, ino) => ({
+        dev: 1n, ino, size, nlink: fault === 'hardlink' && file ? 2n : 1n,
+        isFile: () => file, isDirectory: () => !file,
+        isSymbolicLink: () => false,
+      })
+      const io = {
+        constants: { O_WRONLY: 1, O_CREAT: 2, O_EXCL: 4,
+          ...(!win && { O_RDONLY: 0, O_DIRECTORY: 8, O_NOFOLLOW: 16 }) },
+        realpathSync: { native: (name) => fault === 'redirect' ? name + 'x' :
+          win ? 'C' + name.slice(1) : name },
+        lstatSync(name) {
+          if (name === downloads && ['missing', 'denied'].includes(fault))
+            throw Object.assign(Error(), { code: fault === 'missing' ? 'ENOENT' : 'EACCES' })
+          if (name.endsWith('.html')) return entry(true, fault === 'swap' ? 3n : 2n)
+          if (name === root && fault === 'junction') return { ...entry(false, 1n), isSymbolicLink: () => true }
+          return entry(false, created && fault === 'replace' ? 4n : 1n)
+        },
+        openSync(...args) {
+          opens.push(args)
+          if (args[0] === dir) return 10
+          if (fault === 'collision') throw Object.assign(Error(), { code: 'EEXIST' })
+          created = true
+          return 11
+        },
+        fstatSync(fd) {
+          if (fd === 10) return entry(false, 1n)
+          return entry(fault !== 'nonfile' && !(fault === 'after' && writes), 2n)
+        },
+        writeFileSync(fd, bytes) {
+          writes++
+          assert.equal(fd, 11)
+          size = fault === 'short' ? 1n : BigInt(bytes.length)
+        },
+        closeSync(fd) { closed.push(fd) },
+      }
+      const run = () => saveReport(root, { html }, input, platform, io)
+      if (fault && fault !== 'missing') {
+        assert.throws(run)
+        if (['invalid', 'denied', 'junction', 'redirect'].includes(fault)) assert.deepEqual(opens, [])
+        assert.equal(writes, ['short', 'after'].includes(fault) ? 1 : 0)
+        if (created) assert.ok(closed.includes(11))
+        return
+      }
+      const result = run()
+      assert.equal(result.bytes, Buffer.byteLength(html))
+      if (!input) assert.equal(path.posix.dirname(result.path), fault === 'missing' ? '~' : '~/Downloads')
+      else assert.equal(paths.dirname(result.path), dir)
+      const noLinks = platform === 'darwin' ? 0x20000000 : 16
+      const destination = platform === 'linux' ? '/proc/self/fd/10/' + paths.basename(result.path) : paths.join(dir, paths.basename(result.path))
+      assert.deepEqual(opens, win ? [[destination, 7]] :
+        [[dir, 8 | noLinks], [destination, 7 | noLinks, 0o600]])
+      assert.deepEqual(closed, win ? [11] : [11, 10])
+    }
+    simulate()
+    simulate(null, reports)
+    simulate(null, '')
+    simulate('missing', '')
+    simulate('denied', '')
+    for (const fault of ['junction', 'redirect', 'swap', 'replace', 'collision', 'hardlink', 'nonfile', 'after', 'short'])
+      simulate(fault)
+    if (win) for (const input of ['C:\\', 'C:Reports', '\\Reports', 'C:\\a\\..\\Reports', 'C:\\a:stream', '\\\\server\\share'])
+      simulate('invalid', input)
+  })
+}

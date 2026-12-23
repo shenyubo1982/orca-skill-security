@@ -161,49 +161,97 @@ function exportSnapshot(item) {
   return { filename: 'skill-security-' + item.summary.id + '.html', html: content }
 }
 
-function saveToDownloads(home, { html }) {
+export function saveReport(home, { html }, saveDir = '', platform = process.platform, io = fs) {
+  const windows = platform === 'win32'
+  const paths = windows ? path.win32 : path.posix
+  const stat = (name) => io.lstatSync(name, { bigint: true })
+  const same = (a, b) => a.ino !== 0n && a.ino === b.ino && a.dev === b.dev
+  const canonical = (name) => windows ? name[0].toUpperCase() + name.slice(1) : name
+  assertSafe(typeof saveDir === 'string' && !/[\x00-\x1f\x7f-\x9f]/.test(saveDir))
+  let dir, initial, prefix
+  if (saveDir === '') {
+    dir = paths.resolve(home, 'Downloads')
+    prefix = '~/Downloads/'
+    try {
+      initial = stat(dir)
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      dir = paths.resolve(home)
+      prefix = '~/'
+      initial = stat(dir)
+    }
+  } else {
+    const relative = saveDir.startsWith('~/')
+    const raw = relative ? saveDir.slice(2) : saveDir
+    assertSafe(!raw.split(/[\\/]/).includes('..'))
+    if (windows) {
+      assertSafe(relative || /^[a-z]:[\\/]/i.test(raw))
+      const tail = relative ? raw : raw.slice(3)
+      assertSafe(!tail.includes(':') && !tail.split(/[\\/]/).some(part => /[. ]$/.test(part) && part !== '.'))
+    } else {
+      assertSafe((relative || paths.isAbsolute(raw)) && !raw.includes('\\'))
+    }
+    dir = paths.resolve(relative ? paths.join(home, raw) : raw)
+    prefix = dir + paths.sep
+    initial = stat(dir)
+  }
+  assertSafe(paths.dirname(dir) !== dir)
   const filename = 'skill-security-' + randomUUID() + '.html'
   const bytes = Buffer.from(html, 'utf8')
-  const dir = path.resolve(home, 'Downloads')
-  const file = path.join(dir, filename)
-  assertSafe(bytes.length > 0 && path.dirname(file) === dir)
-  const stat = (name) => fs.lstatSync(name, { bigint: true })
-  const same = (a, b) => a.ino !== 0n && a.ino === b.ino && a.dev === b.dev
-  const initial = stat(dir)
+  const file = paths.join(dir, filename)
+  assertSafe(bytes.length > 0 && paths.dirname(file) === dir)
+  const chain = []
+  for (let cur = dir; ; ) {
+    const entry = cur === dir ? initial : stat(cur)
+    assertSafe(entry.isDirectory() && !entry.isSymbolicLink())
+    chain.unshift([cur, entry])
+    const parent = paths.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
   function checkDirectory() {
-    const current = stat(dir)
-    assertSafe(current.isDirectory() && same(initial, current) && fs.realpathSync.native(dir) === dir)
+    for (const [name, entry] of chain) {
+      const current = stat(name)
+      assertSafe(current.isDirectory() && !current.isSymbolicLink() && same(entry, current))
+    }
+    assertSafe(canonical(io.realpathSync.native(dir)) === canonical(dir))
   }
   checkDirectory()
-  const c = fs.constants
-  // Darwin sys/fcntl.h O_NOFOLLOW_ANY also rejects links in parent components.
-  const noLinks = process.platform === 'darwin' ? 0x20000000 : c.O_NOFOLLOW
-  const directory = fs.openSync(dir, c.O_RDONLY | c.O_DIRECTORY | noLinks)
-  try {
-    assertSafe(same(initial, fs.fstatSync(directory, { bigint: true })))
-    checkDirectory()
-    // wx plus link protection. Never reopen by name for writing.
-    const destination = process.platform === 'linux'
-      ? path.join('/proc/self/fd', String(directory), filename)
-      : file
-    const fd = fs.openSync(destination, c.O_WRONLY | c.O_CREAT | c.O_EXCL | noLinks, 0o600)
+  const c = io.constants
+  const exclusive = c.O_WRONLY | c.O_CREAT | c.O_EXCL
+  function write(destination, flags) {
+    const fd = windows ? io.openSync(destination, flags) : io.openSync(destination, flags, 0o600)
     try {
       function verify() {
-        const opened = fs.fstatSync(fd, { bigint: true })
-        assertSafe(opened.isFile() && opened.nlink === 1n && same(opened, stat(file)))
+        const opened = io.fstatSync(fd, { bigint: true })
+        const named = stat(file)
+        assertSafe(opened.isFile() && opened.nlink === 1n && named.isFile() &&
+          !named.isSymbolicLink() && same(opened, named))
+        if (windows) assertSafe(canonical(io.realpathSync.native(file)) === canonical(file))
         checkDirectory()
-        return Number(opened.size)
+        return opened.size
       }
-      assertSafe(verify() === 0)
-      fs.writeFileSync(fd, bytes)
-      const size = verify()
-      assertSafe(size > 0 && size === bytes.length)
-      return { path: '~/Downloads/' + filename, bytes: size, message: '已保存强制脱敏报告' }
+      assertSafe(verify() === 0n)
+      io.writeFileSync(fd, bytes)
+      assertSafe(verify() === BigInt(bytes.length))
+      return { path: prefix + filename, bytes: bytes.length, message: '已保存强制脱敏报告' }
     } finally {
-      fs.closeSync(fd)
+      io.closeSync(fd)
     }
+  }
+  if (windows) return write(file, exclusive)
+  // Darwin O_NOFOLLOW_ANY also rejects links in parent components.
+  const noLinks = platform === 'darwin' ? 0x20000000 : c.O_NOFOLLOW
+  const directory = io.openSync(dir, c.O_RDONLY | c.O_DIRECTORY | noLinks)
+  try {
+    assertSafe(same(initial, io.fstatSync(directory, { bigint: true })))
+    checkDirectory()
+    const destination = platform === 'linux'
+      ? paths.join('/proc/self/fd', String(directory), filename)
+      : file
+    return write(destination, exclusive | noLinks)
   } finally {
-    fs.closeSync(directory)
+    io.closeSync(directory)
   }
 }
 
@@ -232,12 +280,12 @@ export function service(home = homedir()) {
         return { removed: true }
       }
       if (op === 'saveReportToDownloads') {
-        assertSafe(fields === 'op,reportId' && typeof q.reportId === 'string' && cache.has(q.reportId))
+        assertSafe(['op,reportId', 'op,reportId,saveDir'].includes(fields) && typeof q.reportId === 'string' && cache.has(q.reportId))
         try {
-          return saveToDownloads(home, exportSnapshot(cache.get(q.reportId)))
+          return saveReport(home, exportSnapshot(cache.get(q.reportId)), q.saveDir)
         } catch (error) {
           const reason = error.code === 'ENOSPC' ? '磁盘空间不足' : '请检查目录和写入权限'
-          return { error: '保存失败，' + reason + '。请检查 ~/Downloads 是否残留半成品，可改用复制脱敏 HTML 源码。' }
+          return { error: '保存失败，' + reason + '。请检查保存目录是否残留半成品。请修改为已有、无链接且可写的绝对目录或 ~/ 路径，或恢复默认。' }
         }
       }
       if (op === 'detail' || op === 'exportReport') {

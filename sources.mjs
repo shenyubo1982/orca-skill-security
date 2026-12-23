@@ -110,11 +110,11 @@ export async function download(input) {
 export function checked(p) {
   assertSafe(
     path.isAbsolute(p) &&
-      !p.startsWith('//') &&
-      !p.includes('\\') &&
-      !p.split('/').includes('..') &&
+      (path.sep === '\\' ? /^[a-z]:[\\/][^:]*$/i.test(p) : !p.startsWith('//') && !p.includes('\\')) &&
+      !p.split(/[\\/]/).includes('..') &&
       !privateName(p),
   )
+  p = path.normalize(p)
   let base = path.parse(p).root
   let st
   for (const part of p.slice(base.length).split(path.sep).filter(Boolean)) {
@@ -127,7 +127,7 @@ export function checked(p) {
 }
 export function local(input, home) {
   const p = input.startsWith('~/') ? path.join(home, input.slice(2)) : input
-  assertSafe(!input.split('/').includes('..'))
+  assertSafe(!input.split(/[\\/]/).includes('..'))
   const st = checked(p)
   assertSafe(path.resolve(p) !== path.resolve(home))
   assertSafe(st.isDirectory() || (st.isFile() && archive.test(p)))
@@ -204,7 +204,7 @@ function chain(p) {
 }
 export function installation(home, p) {
   assertSafe(path.isAbsolute(home) && path.resolve(home) === home)
-  assertSafe(p.startsWith(home + path.sep) && !p.includes('\\'))
+  assertSafe(p.startsWith(home + path.sep) && path.normalize(p) === p && (path.sep === '/' ? !p.includes('\\') : !p.slice(2).includes(':')))
   const parts = p.slice(home.length + 1).split(path.sep)
   assertSafe(parts.every((x) => x && x !== '.' && !x.includes('..')))
   assertSafe(

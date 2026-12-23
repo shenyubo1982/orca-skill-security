@@ -57,7 +57,7 @@
       border-bottom: 1px solid var(--line);
     }
     button,
-    #target {
+    #target, #saveDir {
       background: transparent;
       color: inherit;
       font: inherit;
@@ -89,7 +89,7 @@
       border-bottom: 2px solid;
       font-weight: 650;
     }
-    #target {
+    #target, #saveDir {
       margin: 6px 0;
       font-size: 13px;
     }
@@ -220,6 +220,9 @@
   <label
     >自动脱敏 · 隐藏文件名<input id="redact" type="checkbox" checked
   /></label>
+  <label for="saveDir">报告保存目录（留空默认 ~/Downloads，不存在则回落 ~/）</label>
+  <input id="saveDir" placeholder="已有目录的绝对路径或 ~/ 开头的路径" />
+  <button id="resetDir">恢复默认</button>
   <button id="run">开始体检</button>
   <p>风险分越高越危险。静态检查无法保证绝对安全。</p>
   <div id="status" role="status"></div>
@@ -227,6 +230,9 @@
   <script>
     const $ = (id) => document.getElementById(id),
       out = document.querySelector('main')
+    $('resetDir').onclick = () => {
+      $('saveDir').value = ''
+    }
     let batch = false,
       list
     function add(parent, tag, text, cls) {
@@ -367,12 +373,12 @@
       add(box, 'p', r.reason)
       add(box, 'small', r.total + ' 个文件 · ' + r.findings.length + ' 条发现')
       add(out, 'button', '下载脱敏 HTML 报告').onclick = () =>
-        request({ op: 'saveReportToDownloads', reportId: r.id }, (result) => {
+        request({ op: 'saveReportToDownloads', reportId: r.id, saveDir: $('saveDir').value }, (result) => {
           if (!Number.isSafeInteger(result.bytes) || result.bytes <= 0 || !result.path) {
-            $('status').textContent = '保存未确认，请检查 ~/Downloads 是否残留半成品。'
+            $('status').textContent = '保存未确认，请检查保存目录是否残留半成品。'
             return
           }
-          $('status').textContent = result.message + ' · ' + result.path + ' · ' + result.bytes + ' 字节，可双击打开。'
+          $('status').textContent = result.message + ' · ' + result.path + ' · ' + (result.bytes / 1024).toFixed(2) + ' KB，可双击打开。'
         })
       const copy = add(out, 'button', '复制脱敏 HTML 源码')
       const fallback = add(out, 'div')
