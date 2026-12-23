@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -149,6 +150,62 @@ export function audit(input, strict, redact) {
   }
   return { summary, view, report }
 }
+// Render only the anonymized snapshot, never the optional unmasked panel view.
+function exportSnapshot(item) {
+  const content = html(item.report)
+  assertSafe(
+    content.startsWith('<!doctype html><html') &&
+    content.includes('已强制脱敏') &&
+    content.endsWith('</script></html>'),
+  )
+  return { filename: 'skill-security-' + item.summary.id + '.html', html: content }
+}
+
+function saveToDownloads(home, { filename, html }) {
+  const bytes = Buffer.from(html, 'utf8')
+  const dir = path.resolve(home, 'Downloads')
+  const file = path.join(dir, filename)
+  assertSafe(bytes.length > 0 && path.dirname(file) === dir)
+  const stat = (name) => fs.lstatSync(name, { bigint: true })
+  const same = (a, b) => a.ino !== 0n && a.ino === b.ino && a.dev === b.dev
+  const initial = stat(dir)
+  function checkDirectory() {
+    const current = stat(dir)
+    assertSafe(current.isDirectory() && same(initial, current) && fs.realpathSync.native(dir) === dir)
+  }
+  checkDirectory()
+  const c = fs.constants
+  // Darwin sys/fcntl.h O_NOFOLLOW_ANY also rejects links in parent components.
+  const noLinks = process.platform === 'darwin' ? 0x20000000 : c.O_NOFOLLOW
+  const directory = fs.openSync(dir, c.O_RDONLY | c.O_DIRECTORY | noLinks)
+  try {
+    assertSafe(same(initial, fs.fstatSync(directory, { bigint: true })))
+    checkDirectory()
+    // wx plus link protection. Never reopen by name for writing.
+    const destination = process.platform === 'linux'
+      ? path.join('/proc/self/fd', String(directory), filename)
+      : file
+    const fd = fs.openSync(destination, c.O_WRONLY | c.O_CREAT | c.O_EXCL | noLinks, 0o600)
+    try {
+      function verify() {
+        const opened = fs.fstatSync(fd, { bigint: true })
+        assertSafe(opened.isFile() && opened.nlink === 1n && same(opened, stat(file)))
+        checkDirectory()
+        return Number(opened.size)
+      }
+      assertSafe(verify() === 0)
+      fs.writeFileSync(fd, bytes)
+      const size = verify()
+      assertSafe(size === bytes.length)
+      return { path: '~/Downloads/' + filename, bytes: size, message: '已保存强制脱敏报告' }
+    } finally {
+      fs.closeSync(fd)
+    }
+  } finally {
+    fs.closeSync(directory)
+  }
+}
+
 export function service(home = homedir()) {
   const cache = new Map()
   const skills = new Map()
@@ -173,14 +230,19 @@ export function service(home = homedir()) {
         cache.delete(entry.id)
         return { removed: true }
       }
+      if (op === 'saveReportToDownloads') {
+        assertSafe(fields === 'op,reportId' && typeof q.reportId === 'string' && cache.has(q.reportId))
+        try {
+          return saveToDownloads(home, exportSnapshot(cache.get(q.reportId)))
+        } catch {
+          return { error: '保存失败，请检查下载文件夹、权限或同名文件。可改用下载脱敏 HTML 报告。' }
+        }
+      }
       if (op === 'detail' || op === 'exportReport') {
         assertSafe(fields === 'id,op' && typeof id === 'string' && cache.has(id))
         const item = cache.get(id)
         if (op === 'detail') return item.view
-        return {
-          filename: 'skill-security-' + id + '.html',
-          html: html(item.report),
-        }
+        return exportSnapshot(item)
       }
       assertSafe(typeof strict === 'boolean' && typeof redact === 'boolean')
       assertSafe(op === 'scan' || op === 'batch')

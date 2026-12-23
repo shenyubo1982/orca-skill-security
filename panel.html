@@ -5,7 +5,7 @@
     http-equiv="Content-Security-Policy"
     content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
   />
-  <title>技能安全体检</title>
+  <title>Skill 健康检测</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -194,7 +194,7 @@
       <path d="M9 16L14 21L23 11" />
     </svg>
     <div>
-      <h1>技能安全体检</h1>
+      <h1>Skill 健康检测</h1>
       <p>只读静态分析 · 不运行技能</p>
     </div>
   </header>
@@ -334,34 +334,56 @@
     }
     async function download({ filename, html }, fallback) {
       fallback.replaceChildren()
-      const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+      if (typeof html !== 'string' || !html.startsWith('<!doctype html><html') ||
+          !html.includes('<meta charset="utf-8">') || !html.includes('已强制脱敏') ||
+          !html.endsWith('<\/script></html>') || typeof filename !== 'string' ||
+          !/^skill-security-[a-f0-9-]+\.html$/.test(filename)) {
+        $('status').textContent = '脱敏报告不完整，请重新体检。'
+        return
+      }
+      const bytes = new TextEncoder().encode(html)
+      let handle
       if (window.showSaveFilePicker) {
         try {
-          const handle = await window.showSaveFilePicker({
+          handle = await window.showSaveFilePicker({
             suggestedName: filename,
             types: [{ description: 'HTML 报告', accept: { 'text/html': ['.html'] } }],
           })
-          const stream = await handle.createWritable()
-          await stream.write(blob)
+        } catch (error) {
+          if (error.name === 'AbortError') {
+            $('status').textContent = '已取消保存'
+            return
+          }
+          // A sandboxed panel may expose the picker but deny access.
+        }
+      }
+      if (handle) {
+        let stream
+        try {
+          stream = await handle.createWritable()
+          await stream.write(bytes)
           await stream.close()
           $('status').textContent = '已保存脱敏报告'
           return
         } catch {
-          // Cancellation and sandbox restrictions both use browser download.
+          try { await stream?.abort() } catch {}
+          $('status').textContent = '写入失败，请尝试保存到下载文件夹。'
         }
-      }
-      const link = add(fallback, 'a')
-      try {
-        const url = URL.createObjectURL(blob)
-        setTimeout(() => URL.revokeObjectURL(url), 1000)
-        link.href = url
-        link.download = filename
-        link.click()
-        $('status').textContent = '已请求下载，请检查下载列表。'
-      } catch {
-        $('status').textContent = '下载不可用，请复制 HTML 源码。'
-      } finally {
-        link.remove()
+      } else if (bytes.length <= 512 * 1024) {
+        // Percent encoding expands each byte to at most three characters.
+        const link = add(fallback, 'a')
+        try {
+          link.href = 'data:text/html;charset=utf-8,' + encodeURIComponent(html)
+          link.download = filename
+          link.click()
+          $('status').textContent = '已请求下载，请检查下载列表。'
+        } catch {
+          $('status').textContent = '下载不可用，请尝试保存到下载文件夹。'
+        } finally {
+          link.remove()
+        }
+      } else {
+        $('status').textContent = '报告较大，请保存到下载文件夹或复制源码。'
       }
       const details = add(fallback, 'details')
       add(details, 'summary', '未收到下载？复制 HTML 源码')
@@ -394,6 +416,10 @@
       add(box, 'p', r.reason)
       add(box, 'small', r.total + ' 个文件 · ' + r.findings.length + ' 条发现')
       const save = add(out, 'button', '下载脱敏 HTML 报告')
+      add(out, 'button', '保存到下载文件夹').onclick = () =>
+        request({ op: 'saveReportToDownloads', reportId: r.id }, (result) => {
+          $('status').textContent = result.message + ' · ' + result.path + ' · ' + result.bytes + ' 字节'
+        })
       const fallback = add(out, 'div')
       save.onclick = () =>
         request({ op: 'exportReport', id: r.id }, (data) => download(data, fallback))
