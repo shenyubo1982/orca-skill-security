@@ -107,29 +107,39 @@ export async function download(input) {
     remote: { bytes, document, tgz: /\.(tgz|tar\.gz)$/i.test(url.pathname) },
   })
 }
-export function checked(p) {
+export function checked(p, paths = path) {
   assertSafe(
-    path.isAbsolute(p) &&
-      !p.startsWith('//') &&
-      !p.includes('\\') &&
-      !p.split('/').includes('..') &&
+    paths.isAbsolute(p) &&
+      (paths.sep === '\\' ? /^[a-z]:[\\/][^:]*$/i.test(p) : !p.startsWith('//') && !p.includes('\\')) &&
+      !p.split(/[\\/]/).includes('..') &&
       !privateName(p),
   )
-  let base = path.parse(p).root
+  p = paths.normalize(p)
+  let base = paths.parse(p).root
   let st
-  for (const part of p.slice(base.length).split(path.sep).filter(Boolean)) {
-    base = path.join(base, part)
+  for (const part of p.slice(base.length).split(paths.sep).filter(Boolean)) {
+    base = paths.join(base, part)
     st = fs.lstatSync(base)
     assertSafe(!st.isSymbolicLink())
   }
   assertSafe(st)
   return st
 }
-export function local(input, home) {
-  const p = input.startsWith('~/') ? path.join(home, input.slice(2)) : input
-  assertSafe(!input.split('/').includes('..'))
-  const st = checked(p)
-  assertSafe(path.resolve(p) !== path.resolve(home))
+export function local(input, home, paths = path) {
+  const p = input.startsWith('~/') ? paths.join(home, input.slice(2)) : input
+  assertSafe(!input.split(/[\\/]/).includes('..'))
+  const st = checked(p, paths)
+  if (st.isDirectory()) {
+    // Compare filesystem identities before load can enumerate a home alias.
+    const target = fs.statSync(p, { bigint: true })
+    const user = fs.statSync(home, { bigint: true })
+    if (target.ino && user.ino) {
+      assertSafe(target.dev !== user.dev || target.ino !== user.ino)
+    } else {
+      const canonical = (name) => paths.resolve(fs.realpathSync.native(name)).normalize('NFC').toLowerCase()
+      assertSafe(canonical(p) !== canonical(home))
+    }
+  }
   assertSafe(st.isDirectory() || (st.isFile() && archive.test(p)))
   return load(p)
 }
@@ -204,7 +214,7 @@ function chain(p) {
 }
 export function installation(home, p) {
   assertSafe(path.isAbsolute(home) && path.resolve(home) === home)
-  assertSafe(p.startsWith(home + path.sep) && !p.includes('\\'))
+  assertSafe(p.startsWith(home + path.sep) && path.normalize(p) === p && (path.sep === '/' ? !p.includes('\\') : !p.slice(2).includes(':')))
   const parts = p.slice(home.length + 1).split(path.sep)
   assertSafe(parts.every((x) => x && x !== '.' && !x.includes('..')))
   assertSafe(

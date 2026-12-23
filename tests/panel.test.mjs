@@ -38,6 +38,9 @@ function panel(request, clipboard) {
   ids.get('batch').onclick()
   return {
     status: ids.get('status'),
+    saveSettings: document.getElementById('saveSettings'),
+    saveDir: document.getElementById('saveDir'),
+    resetDir: ids.get('resetDir'),
     scan: ids.get('run').onclick,
     find: (text) => walk(main).find((el) => el.textContent === text),
   }
@@ -76,8 +79,8 @@ for (const outcome of ['error', 'timeout', 'success']) {
   })
 }
 
-async function reportPanel(result, clipboard) {
-  const rpc = service()
+async function reportPanel(result, clipboard, platform = 'darwin') {
+  const rpc = service(undefined, platform)
   const view = await rpc({ op: 'scan', strict: true, redact: false,
     target: fileURLToPath(new URL('./fixtures/hidden-note', import.meta.url)) })
   const calls = []
@@ -90,15 +93,27 @@ async function reportPanel(result, clipboard) {
   }, clipboard)
   await ui.scan()
   await ui.find('demo').parent.parent.onclick()
+  assert.equal(ui.saveSettings.hidden, platform === 'win32')
+  if (platform === 'win32') {
+    assert.equal(ui.find('下载脱敏 HTML 报告'), undefined)
+    assert.deepEqual(calls, [])
+    return ui
+  }
+  const input = ui.saveDir
+  input.value = '~/Reports'
   await ui.find('下载脱敏 HTML 报告').onclick()
-  assert.deepEqual(calls, [{ op: 'saveReportToDownloads', reportId: view.id }])
+  assert.deepEqual(calls.pop(), { op: 'saveReportToDownloads', reportId: view.id, saveDir: '~/Reports' })
+  ui.resetDir.onclick()
+  assert.equal(input.value, '')
+  await ui.find('下载脱敏 HTML 报告').onclick()
+  assert.deepEqual(calls, [{ op: 'saveReportToDownloads', reportId: view.id, saveDir: '' }])
   return ui
 }
 
 test('download goes directly to worker and reports verified size', async () => {
   assert.doesNotMatch(script, /showSaveFilePicker|\.download\b|data:text\/html|createObjectURL/)
   const ui = await reportPanel({ path: '~/Downloads/demo.html', bytes: 123, message: '已脱敏' })
-  assert.equal(ui.status.textContent, '已脱敏 · ~/Downloads/demo.html · 123 字节，可双击打开。')
+  assert.equal(ui.status.textContent, '已脱敏 · ~/Downloads/demo.html · 0.12 KB，可双击打开。')
   const empty = await reportPanel({ path: '~/Downloads/demo.html', bytes: 0 })
   assert.match(empty.status.textContent, /保存未确认/)
 })
@@ -114,4 +129,12 @@ test('failed download still allows copying only the redacted HTML', async () => 
   const manual = await reportPanel({ error })
   await manual.find('复制脱敏 HTML 源码').onclick()
   assert.match(manual.status.textContent, /已选中源码/)
+})
+
+test('Windows report offers manual redacted export without a direct save', async () => {
+  let content
+  const ui = await reportPanel(null, { writeText(value) { content = value } }, 'win32')
+  await ui.find('复制脱敏 HTML 源码').onclick()
+  assert.match(content, /已强制脱敏/)
+  assert.doesNotMatch(content, /hidden-note|SKILL\.md/)
 })

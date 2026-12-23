@@ -152,7 +152,8 @@ function typeOf(name, data) {
 function readRegular(p, st) {
   const fd = fs.openSync(
     p,
-    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    process.platform === 'win32' ? fs.constants.O_RDONLY :
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
   )
   try {
     const now = fs.fstatSync(fd)
@@ -255,7 +256,7 @@ export function load(
     if (!check(root, followRootSymlink)) return
     const real = fs.realpathSync(root)
     function walk(p, depth) {
-      const name = path.relative(root, p) || path.basename(p)
+      const name = path.relative(root, p).split(path.sep).join('/') || path.basename(p)
       assertSafe(++nodes <= MAX_ENTRIES && depth <= 80)
       if (depth && path.basename(p).toLowerCase() === '.git') return
       if (privateName(name)) return problem('SC-PRIVATE', name)
@@ -270,7 +271,7 @@ export function load(
         try {
           for (let item; (item = d.readSync()); ) {
             const next = path.join(p, item.name)
-            const rel = path.relative(root, next)
+            const rel = path.relative(root, next).split(path.sep).join('/')
             if (
               prefix &&
               !rel.startsWith(prefix) &&
@@ -368,9 +369,11 @@ export function ownership(entries) {
       .map((x) => path.posix.dirname(x.file)),
   )
   return (file) => {
-    for (let p = path.posix.dirname(file); ; p = path.posix.dirname(p)) {
+    for (let p = path.posix.dirname(file); ; ) {
       if (roots.has(p)) return p
-      if (p === '.' || p === '/') return null
+      const parent = path.posix.dirname(p)
+      if (parent === p) return null
+      p = parent
     }
   }
 }
