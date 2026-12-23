@@ -161,7 +161,8 @@ function exportSnapshot(item) {
   return { filename: 'skill-security-' + item.summary.id + '.html', html: content }
 }
 
-function saveToDownloads(home, { filename, html }) {
+function saveToDownloads(home, { html }) {
+  const filename = 'skill-security-' + randomUUID() + '.html'
   const bytes = Buffer.from(html, 'utf8')
   const dir = path.resolve(home, 'Downloads')
   const file = path.join(dir, filename)
@@ -196,7 +197,7 @@ function saveToDownloads(home, { filename, html }) {
       assertSafe(verify() === 0)
       fs.writeFileSync(fd, bytes)
       const size = verify()
-      assertSafe(size === bytes.length)
+      assertSafe(size > 0 && size === bytes.length)
       return { path: '~/Downloads/' + filename, bytes: size, message: '已保存强制脱敏报告' }
     } finally {
       fs.closeSync(fd)
@@ -234,8 +235,9 @@ export function service(home = homedir()) {
         assertSafe(fields === 'op,reportId' && typeof q.reportId === 'string' && cache.has(q.reportId))
         try {
           return saveToDownloads(home, exportSnapshot(cache.get(q.reportId)))
-        } catch {
-          return { error: '保存失败，请检查下载文件夹、权限或同名文件。可改用下载脱敏 HTML 报告。' }
+        } catch (error) {
+          const reason = error.code === 'ENOSPC' ? '磁盘空间不足' : '请检查目录和写入权限'
+          return { error: '保存失败，' + reason + '。请检查 ~/Downloads 是否残留半成品，可改用复制脱敏 HTML 源码。' }
         }
       }
       if (op === 'detail' || op === 'exportReport') {

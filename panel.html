@@ -332,73 +332,24 @@
       }
       reset()
     }
-    async function download({ filename, html }, fallback) {
+    async function copySource({ html }, fallback) {
       fallback.replaceChildren()
       if (typeof html !== 'string' || !html.startsWith('<!doctype html><html') ||
           !html.includes('<meta charset="utf-8">') || !html.includes('已强制脱敏') ||
-          !html.endsWith('<\/script></html>') || typeof filename !== 'string' ||
-          !/^skill-security-[a-f0-9-]+\.html$/.test(filename)) {
+          !html.endsWith('<\/script></html>')) {
         $('status').textContent = '脱敏报告不完整，请重新体检。'
         return
       }
-      const bytes = new TextEncoder().encode(html)
-      let handle
-      if (window.showSaveFilePicker) {
-        try {
-          handle = await window.showSaveFilePicker({
-            suggestedName: filename,
-            types: [{ description: 'HTML 报告', accept: { 'text/html': ['.html'] } }],
-          })
-        } catch (error) {
-          if (error.name === 'AbortError') {
-            $('status').textContent = '已取消保存'
-            return
-          }
-          // A sandboxed panel may expose the picker but deny access.
-        }
-      }
-      if (handle) {
-        let stream
-        try {
-          stream = await handle.createWritable()
-          await stream.write(bytes)
-          await stream.close()
-          $('status').textContent = '已保存脱敏报告'
-          return
-        } catch {
-          try { await stream?.abort() } catch {}
-          $('status').textContent = '写入失败，请尝试保存到下载文件夹。'
-        }
-      } else if (bytes.length <= 512 * 1024) {
-        // Percent encoding expands each byte to at most three characters.
-        const link = add(fallback, 'a')
-        try {
-          link.href = 'data:text/html;charset=utf-8,' + encodeURIComponent(html)
-          link.download = filename
-          link.click()
-          $('status').textContent = '已请求下载，请检查下载列表。'
-        } catch {
-          $('status').textContent = '下载不可用，请尝试保存到下载文件夹。'
-        } finally {
-          link.remove()
-        }
-      } else {
-        $('status').textContent = '报告较大，请保存到下载文件夹或复制源码。'
-      }
-      const details = add(fallback, 'details')
-      add(details, 'summary', '未收到下载？复制 HTML 源码')
-      const source = add(details, 'textarea')
-      source.readOnly = true
-      source.value = html
-      source.setAttribute('aria-label', '脱敏 HTML 源码')
-      add(details, 'button', '复制 HTML 源码').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(html)
+        $('status').textContent = '已复制脱敏 HTML 源码'
+      } catch {
+        const source = add(fallback, 'textarea')
+        source.readOnly = true
+        source.value = html
+        source.setAttribute('aria-label', '脱敏 HTML 源码')
         source.select()
-        try {
-          await navigator.clipboard.writeText(html)
-          $('status').textContent = '已复制脱敏 HTML 源码'
-        } catch {
-          $('status').textContent = '已选中源码，请按 Ctrl+C 或 ⌘C 复制。'
-        }
+        $('status').textContent = '已选中源码，请按 Ctrl+C 或 ⌘C 复制。'
       }
     }
     function report(r) {
@@ -415,14 +366,18 @@
       add(row, 'b', '风险分 ' + r.score + ' / 100')
       add(box, 'p', r.reason)
       add(box, 'small', r.total + ' 个文件 · ' + r.findings.length + ' 条发现')
-      const save = add(out, 'button', '下载脱敏 HTML 报告')
-      add(out, 'button', '保存到下载文件夹').onclick = () =>
+      add(out, 'button', '下载脱敏 HTML 报告').onclick = () =>
         request({ op: 'saveReportToDownloads', reportId: r.id }, (result) => {
-          $('status').textContent = result.message + ' · ' + result.path + ' · ' + result.bytes + ' 字节'
+          if (!Number.isSafeInteger(result.bytes) || result.bytes <= 0 || !result.path) {
+            $('status').textContent = '保存未确认，请检查 ~/Downloads 是否残留半成品。'
+            return
+          }
+          $('status').textContent = result.message + ' · ' + result.path + ' · ' + result.bytes + ' 字节，可双击打开。'
         })
+      const copy = add(out, 'button', '复制脱敏 HTML 源码')
       const fallback = add(out, 'div')
-      save.onclick = () =>
-        request({ op: 'exportReport', id: r.id }, (data) => download(data, fallback))
+      copy.onclick = () =>
+        request({ op: 'exportReport', id: r.id }, (data) => copySource(data, fallback))
       if (batch) removal(out, list.rows.find((x) => x.id === r.id))
       add(out, 'h2', '五项检查')
       for (const [name, value] of r.checks) {

@@ -324,11 +324,11 @@ test('duplicate visible paths block every occurrence', async (t) => {
   }
 })
 
-test('1.1.1 branding and plugin identity', () => {
+test('1.1.2 branding and plugin identity', () => {
   const read = (name) => fs.readFileSync(new URL('../' + name, import.meta.url), 'utf8')
   const manifest = JSON.parse(read('orca-plugin.json'))
   const pkg = JSON.parse(read('package.json'))
-  assert.equal(pkg.version, '1.1.1')
+  assert.equal(pkg.version, '1.1.2')
   assert.equal(manifest.version, pkg.version)
   assert.deepEqual(pkg.dependencies ?? {}, {})
   assert.equal(manifest.publisher + '.' + manifest.id, 'shenyubo1982.skill-security')
@@ -354,9 +354,10 @@ test('Downloads is exclusive, private, byte exact and cache scoped', async (t) =
   fs.mkdirSync(dir)
   for (const extra of [{ reportId: '../escape' }, { reportId: null }, { filename: '../x' }, { html: 'x' }])
     assert.ok((await rpc({ ...save, ...extra })).error)
-  const { html, filename } = await rpc({ op: 'exportReport', id })
+  const { html } = await rpc({ op: 'exportReport', id })
   const result = await rpc(save)
-  assert.equal(result.path, '~/Downloads/' + filename, JSON.stringify(result))
+  assert.match(result.path, /^~\/Downloads\/skill-security-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.html$/)
+  const filename = path.basename(result.path)
   assert.match(result.message, /脱敏/)
   const file = path.join(dir, filename)
   assert.equal(fs.statSync(file).mode & 0o777, 0o600)
@@ -366,9 +367,12 @@ test('Downloads is exclusive, private, byte exact and cache scoped', async (t) =
   assert.match(html, /^<!doctype html>.*已强制脱敏.*<\/script><\/html>$/s)
   assert.doesNotMatch(html + JSON.stringify(result), /TOPSECRET|SKILL\.md|private-name/)
   assert.ok(!(html + JSON.stringify(result)).includes(root))
-  fs.writeFileSync(file, 'existing')
-  assert.ok((await rpc(save)).error)
-  assert.equal(fs.readFileSync(file, 'utf8'), 'existing')
+  const again = await rpc(save)
+  assert.notEqual(again.path, result.path)
+  assert.equal(again.bytes, result.bytes)
+  assert.equal(fs.readFileSync(path.join(dir, path.basename(again.path)), 'utf8'), html)
+  assert.equal(fs.readFileSync(file, 'utf8'), html)
+  assert.equal(fs.readdirSync(dir).length, 2)
   await rpc(scan)
   fs.renameSync(file, file + '.bak')
   assert.ok((await rpc(save)).error)
@@ -386,13 +390,15 @@ test('Downloads rejects links and replacement before writing', async (t) => {
   assert.ok((await rpc(save)).error)
   fs.renameSync(dir, dir + '.link')
   fs.mkdirSync(dir)
-  const file = path.join(dir, 'skill-security-' + id + '.html')
-  fs.symlinkSync(path.join(outside, 'escape'), file)
-  assert.ok((await rpc(save)).error)
-  fs.renameSync(file, file + '.link')
   const open = fs.openSync
-  t.mock.method(fs, 'openSync', (name, ...args) => {
-    if (path.basename(name) === path.basename(file)) {
+  const hook = t.mock.method(fs, 'openSync', (name, ...args) => {
+    if (name !== dir) fs.symlinkSync(path.join(outside, 'escape'), name)
+    return open(name, ...args)
+  })
+  assert.ok((await rpc(save)).error)
+  assert.equal(fs.readdirSync(dir).length, 1)
+  hook.mock.mockImplementation((name, ...args) => {
+    if (name !== dir) {
       fs.renameSync(dir, dir + '.old')
       fs.symlinkSync(outside, dir)
     }
@@ -400,4 +406,26 @@ test('Downloads rejects links and replacement before writing', async (t) => {
   })
   assert.ok((await rpc(save)).error)
   assert.deepEqual(fs.readdirSync(outside), [])
+})
+
+test('Downloads reports partial files on ENOSPC or short write', async (t) => {
+  const root = home(t)
+  const rpc = service(root)
+  const { id } = await rpc({ op: 'scan', target: skill(root, 'demo'), ...flags })
+  const dir = path.join(root, 'Downloads')
+  fs.mkdirSync(dir)
+  let full = true
+  t.mock.method(fs, 'writeFileSync', (fd, bytes) => {
+    fs.writeSync(fd, bytes, 0, 1)
+    if (full) throw Object.assign(new Error(root), { code: 'ENOSPC' })
+  })
+  for (const enospc of [true, false]) {
+    full = enospc
+    const result = await rpc({ op: 'saveReportToDownloads', reportId: id })
+    assert.deepEqual(Object.keys(result), ['error'])
+    assert.match(result.error, /保存失败.*~\/Downloads.*残留半成品/)
+    if (full) assert.match(result.error, /磁盘空间不足/)
+    assert.ok(!result.error.includes(root))
+  }
+  assert.equal(fs.readdirSync(dir).length, 2)
 })
